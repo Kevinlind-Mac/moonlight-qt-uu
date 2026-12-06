@@ -2,6 +2,7 @@
 
 #include <QSemaphore>
 #include <QPoint>
+#include <QImage>
 #include <QJsonArray>
 #include <QQuickWindow>
 
@@ -35,6 +36,7 @@ class QScreen;
 #ifdef Q_OS_DARWIN
 class MacNotchSpace;
 class MacQtEventPumpInputGuard;
+class MacStreamOverlays;
 #endif
 #ifdef MOONLIGHT_ENABLE_FUNCTION_TESTS
 class StylusReplayTest;
@@ -160,6 +162,22 @@ public:
         }
     }
 
+    static void reportLiveTelemetry(int rttMs, int renderedFps)
+    {
+        if (s_ActiveSession != nullptr) {
+            s_ActiveSession->m_LiveRttMs.store(rttMs, std::memory_order_relaxed);
+            s_ActiveSession->m_LiveRenderedFps.store(renderedFps, std::memory_order_relaxed);
+        }
+    }
+
+    static bool takeScreenshotRequest()
+    {
+        return s_ActiveSession != nullptr &&
+               s_ActiveSession->m_ScreenshotRequested.exchange(false, std::memory_order_acq_rel);
+    }
+
+    static void deliverCapturedScreenshot(QImage image);
+
     Overlay::OverlayManager& getOverlayManager()
     {
         return m_OverlayManager;
@@ -236,6 +254,17 @@ private:
                              int& width, int& height);
 
     void toggleFullscreen();
+    void exitFullscreenToWindowed();
+    void applyWindowScalePreset(int scalePercent);
+    void applyWindowOpacityPercent(int opacityPercent);
+    void applyPendingStreamReconfig();
+    void requestStreamScreenshot();
+    void processCapturedScreenshot();
+    void toggleViewOnlyMode();
+    void toggleFloatingCapsuleHidden();
+    void triggerRemoteSystemAction(OverlayMenuPanel::MenuAction action);
+    void rebuildSupportedVideoFormatsForCurrentPrefs();
+    void refreshMacOverlayAttachment();
     bool setSdlWindowFullscreen(bool fullscreen);
 
     // Qt-based overlay menu
@@ -402,6 +431,23 @@ private:
     SDL_mutex* m_DecoderLock;
     bool m_AudioDisabled;
     bool m_AudioMuted;
+    bool m_UserAudioMuted = false;
+    bool m_WindowAlwaysOnTop = false;
+    bool m_ViewOnlyMode = false;
+    bool m_FloatingCapsuleHiddenInFullscreen = false;
+    int  m_NextSunshineScreenIndex = 0;
+    int  m_WindowScalePercent = 82;
+    int  m_WindowOpacityPercent = 100;
+    bool m_PendingStreamReconfig = false;
+    QString m_PendingStreamReconfigToast;
+    Uint32 m_PendingWindowedGeometryRestoreTicks = 0;
+    Uint32 m_LastCapsuleTelemetrySyncTicks = 0;
+    std::atomic<int> m_LiveRttMs { 0 };
+    std::atomic<int> m_LiveRenderedFps { 0 };
+    std::atomic_bool m_ScreenshotRequested { false };
+    std::atomic_bool m_HasCapturedScreenshot { false };
+    std::mutex m_CapturedScreenshotMutex;
+    QImage m_CapturedScreenshot;
     Uint32 m_FullScreenFlag;
     QQuickWindow* m_QtWindow;
     QWindow* m_WaylandStreamWindow;
@@ -471,6 +517,7 @@ private:
 #ifdef Q_OS_DARWIN
     std::unique_ptr<MacNotchSpace> m_MacNotchSpace;
     std::unique_ptr<MacQtEventPumpInputGuard> m_MacQtEventPumpInputGuard;
+    std::unique_ptr<MacStreamOverlays> m_MacStreamOverlays;
 #endif
     OverlayMenuPanel::FileMappingState m_FileMappingState;
     QString m_FileMappingDetail;

@@ -3,6 +3,8 @@
 #include "overlayrasterwindow.h"
 #include <QPainter>
 #include <QMouseEvent>
+#include <QElapsedTimer>
+#include <QVariantAnimation>
 #include <QSurfaceFormat>
 #include <QTouchEvent>
 #include <atomic>
@@ -39,6 +41,7 @@ public:
     // Position is global for detached windows and parent-local for child windows.
     using ClickCallback =
         std::function<void(const QPoint& pointerPosition, bool closeWhenPointerOutside)>;
+    using QuickActionCallback = std::function<void()>;
     using EventWakeCallback = std::function<void()>;
 
     explicit OverlayMenuButton(QWindow* parent = nullptr,
@@ -46,6 +49,16 @@ public:
     ~OverlayMenuButton() override;
 
     void setClickCallback(ClickCallback cb) { m_ClickCallback = std::move(cb); }
+    void setToggleFullscreenCallback(QuickActionCallback cb) {
+        m_ToggleFullscreenCallback = std::move(cb);
+    }
+    void setFullscreenState(bool isFullscreen);
+    bool isFullscreenState() const { return m_IsFullscreen; }
+    void updateLiveTelemetry(int rttMs, int fps);
+    void setViewOnlyState(bool viewOnly);
+    bool isViewOnlyState() const { return m_ViewOnlyMode; }
+    void setAutoTuckEnabled(bool enabled);
+    void tickAutoTuck();
     void setEventWakeCallback(EventWakeCallback cb);
 
     /**
@@ -98,8 +111,14 @@ private:
 #endif
 
     enum class InputSource { None, Mouse, Touch };
+    enum class HoverZone { None, Menu, QuickToggle };
 
     void drawCrescentMoon(QPainter& p, qreal cx, qreal cy, qreal radius);
+    QSize capsuleSize() const { return QSize(kPillWidth, kPillHeight); }
+    qreal idleOpacity() const { return m_Tucked ? 0.28 : (m_IsFullscreen ? 0.56 : 0.64); }
+    QPoint computeTuckedPosition(const QPoint& basePos) const;
+    void setTuckedState(bool tucked);
+    HoverZone zoneAtLocalPos(const QPoint& localPos) const;
     QPoint clampToParent(const QPoint& position) const;
     void beginInteraction(InputSource source, const QPoint& globalPosition);
     void updateInteraction(const QPoint& globalPosition);
@@ -114,10 +133,21 @@ private:
 #endif
 
     ClickCallback m_ClickCallback;
+    QuickActionCallback m_ToggleFullscreenCallback;
     EventWakeCallback m_EventWakeCallback;
     mutable std::mutex m_EventWakeCallbackMutex;
     OverlayEventWakeState m_EventWakeState;
     bool m_Hovered;
+    HoverZone m_HoveredZone = HoverZone::None;
+    bool m_IsFullscreen = false;
+    bool m_ViewOnlyMode = false;
+    bool m_AutoTuckEnabled = true;
+    bool m_Tucked = false;
+    int m_LiveRttMs = 0;
+    int m_LiveFps = 0;
+    QPoint m_UntuckedPosition;
+    QElapsedTimer m_IdleTimer;
+    QVariantAnimation* m_PosAnim = nullptr;
     std::atomic_bool m_ButtonVisible;
     bool m_Dragging;
     InputSource m_InputSource;
@@ -137,7 +167,10 @@ private:
     std::unique_ptr<LinuxDisplayEventMonitor> m_NativeEventMonitor;
 #endif
 
-    // Button size (logical pixels)
-    static constexpr int kButtonSize = 36;
-    static constexpr int kMargin = 10;  // margin from window edge
+    // UU-style dual-action floating capsule with live telemetry dimensions (logical pixels)
+    static constexpr int kPillWidth = 236;
+    static constexpr int kPillHeight = 34;
+    static constexpr int kDividerX = 152;
+    static constexpr int kMargin = 8;
+    static constexpr qint64 kFullscreenIdleTuckMs = 3200;
 };

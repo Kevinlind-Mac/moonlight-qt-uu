@@ -1,4 +1,12 @@
-# Moonlight V+ for PC
+# Moonlight V+ for PC — macOS UU远程风格优化版 (`UU Edition`)
+
+> **本仓库为 macOS 专属 UU远程风格交互增强分支**：默认窗口化启动、全屏跨 Space 实时延迟/帧率悬浮胶囊（贴边自动半隐）、一键退回窗口化界面、Mac `⌘` 快捷键智能映射 `Ctrl`、只看不控观看模式、零权限原生 4K 无损截图与远端多屏/系统指令箱。
+>
+> 👉 **[查看完整功能介绍、实机界面预览与快捷键速查 → `README_UU_EDITION.md`](README_UU_EDITION.md)**
+
+![三态智能悬浮胶囊](docs/uu-edition/uu_capsules_preview.png)
+
+---
 
 [English](README.en.md)
 

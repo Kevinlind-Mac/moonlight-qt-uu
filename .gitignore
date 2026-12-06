@@ -24,3 +24,5 @@ tests/*/release/
 projects/
 __pycache__/
 *.pyc
+backup/
+*.dmg

@@ -94,6 +94,9 @@
 #define SER_BACKGROUNDIMAGELOCALPATH "backgroundimagelocalpath"
 #define SER_BACKGROUNDOVERLAYOPACITY "backgroundoverlayopacity"
 #define SER_BACKGROUNDSETUPCOMPLETED "backgroundsetupcompleted"
+#define SER_UU_UX_MIGRATION_VER "uuUxMigrationVer"
+#define SER_MAC_CMD_SHORTCUTS "macCmdShortcuts"
+#define SER_FULLSCREEN_AUTO_TUCK "fullscreenAutoTuck"
 
 #define CURRENT_DEFAULT_VER 2
 
@@ -371,6 +374,12 @@ void StreamingPreferences::reload()
     packetSize = settings.value(SER_PACKETSIZE, 0).toInt();
     swapMouseButtons = settings.value(SER_SWAPMOUSEBUTTONS, false).toBool();
     swapWinAltKeys = settings.value(SER_SWAPWINALTKEYS, false).toBool();
+#ifdef Q_OS_DARWIN
+    macCmdShortcuts = settings.value(SER_MAC_CMD_SHORTCUTS, true).toBool();
+#else
+    macCmdShortcuts = settings.value(SER_MAC_CMD_SHORTCUTS, false).toBool();
+#endif
+    fullscreenAutoTuck = settings.value(SER_FULLSCREEN_AUTO_TUCK, true).toBool();
     muteOnFocusLoss = settings.value(SER_MUTEONFOCUSLOSS, false).toBool();
     backgroundGamepad = settings.value(SER_BACKGROUNDGAMEPAD, false).toBool();
     m_PersistedGamepadUiNavigation = settings.value(SER_GAMEPADUINAVIGATION, true).toBool();
@@ -421,10 +430,16 @@ void StreamingPreferences::reload()
                                                   static_cast<int>(VideoDecoderSelection::VDS_AUTO)).toInt());
     rendererSelection = static_cast<RendererSelection>(settings.value(SER_RENDERER,
                                                   static_cast<int>(RendererSelection::RS_AUTO)).toInt());
+#ifdef Q_OS_DARWIN
+    windowMode = static_cast<WindowMode>(settings.value(
+        SER_WINDOWMODE,
+        static_cast<int>(WindowMode::WM_WINDOWED)).toInt());
+#else
     windowMode = static_cast<WindowMode>(settings.value(SER_WINDOWMODE,
                                                         // Try to load from the old preference value too
                                                         static_cast<int>(settings.value(SER_FULLSCREEN, true).toBool() ?
                                                                              recommendedFullScreenMode : WindowMode::WM_WINDOWED)).toInt());
+#endif
     uiDisplayMode = static_cast<UIDisplayMode>(settings.value(SER_UIDISPLAYMODE,
                                                static_cast<int>(settings.value(SER_STARTWINDOWED, true).toBool() ? UIDisplayMode::UI_WINDOWED
                                                                                                                  : UIDisplayMode::UI_MAXIMIZED)).toInt());
@@ -498,6 +513,31 @@ void StreamingPreferences::reload()
             windowMode = WindowMode::WM_FULLSCREEN_DESKTOP;
         }
     }
+
+#ifdef Q_OS_DARWIN
+    // UU远程风格交互一次性迁移：默认窗口化启动、启用悬浮控制球、默认桌面自由鼠标与无边界移动
+    const int uuMigVer = settings.value(SER_UU_UX_MIGRATION_VER, 0).toInt();
+    if (uuMigVer < 1) {
+        windowMode = WindowMode::WM_WINDOWED;
+        overlayMenuPosition = OverlayMenuPosition::OMP_BUTTON;
+        mouseMode = MouseMode::MM_ABSOLUTE_LOCAL;
+        m_PersistedMouseMode = mouseMode;
+        pointerRegionLockMode = PointerRegionLockMode::PRL_OFF;
+
+        settings.setValue(SER_WINDOWMODE, static_cast<int>(windowMode));
+        settings.setValue(SER_OVERLAYMENUPLACEMENT, static_cast<int>(overlayMenuPosition));
+        saveMouseMode(settings, mouseMode);
+        settings.setValue(SER_POINTERREGIONLOCK, static_cast<int>(pointerRegionLockMode));
+    }
+    if (uuMigVer < 2) {
+        macCmdShortcuts = true;
+        fullscreenAutoTuck = true;
+        settings.setValue(SER_MAC_CMD_SHORTCUTS, macCmdShortcuts);
+        settings.setValue(SER_FULLSCREEN_AUTO_TUCK, fullscreenAutoTuck);
+        settings.setValue(SER_UU_UX_MIGRATION_VER, 2);
+        settings.sync();
+    }
+#endif
 
     // Fixup VCC value to the new settings format with codec and HDR separate
     if (videoCodecConfig == VCC_FORCE_HEVC_HDR_DEPRECATED) {
@@ -910,6 +950,8 @@ void StreamingPreferences::save()
     settings.setValue(SER_DEFAULTVER, CURRENT_DEFAULT_VER);
     settings.setValue(SER_SWAPMOUSEBUTTONS, swapMouseButtons);
     settings.setValue(SER_SWAPWINALTKEYS, swapWinAltKeys);
+    settings.setValue(SER_MAC_CMD_SHORTCUTS, macCmdShortcuts);
+    settings.setValue(SER_FULLSCREEN_AUTO_TUCK, fullscreenAutoTuck);
     settings.setValue(SER_MUTEONFOCUSLOSS, muteOnFocusLoss);
     settings.setValue(SER_BACKGROUNDGAMEPAD, backgroundGamepad);
     settings.setValue(SER_GAMEPADUINAVIGATION, m_HasGamepadUiNavigationLaunchOverride

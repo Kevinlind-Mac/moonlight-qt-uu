@@ -116,7 +116,7 @@ Item {
         SdlGamepadKeyNavigation.enable()
 
         // Pop the StreamSegue off the stack if this is a GUI-based app launch
-        if (!quitAfter) {
+        if (!quitAfter && typeof stackView !== "undefined" && stackView && stackView.depth > 1) {
             stackView.pop()
         }
 

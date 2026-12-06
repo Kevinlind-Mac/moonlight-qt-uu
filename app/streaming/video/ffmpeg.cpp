@@ -5,12 +5,20 @@
 #include "streaming/session.h"
 
 #include <cmath>
+#include <QImage>
 
 #include <h264_stream.h>
 extern "C" {
+#include <libavutil/hwcontext.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
 }
+
+#ifdef Q_OS_DARWIN
+#include <VideoToolbox/VTUtilities.h>
+#include <CoreGraphics/CoreGraphics.h>
+#endif
 
 #include "ffmpeg-renderers/sdlvid.h"
 #include "ffmpeg-renderers/genhwaccel.h"
@@ -1880,6 +1888,75 @@ int FFmpegVideoDecoder::decoderThreadProcThunk(void *context)
     return 0;
 }
 
+namespace {
+QImage captureDecodedFrameToImage(AVFrame* frame)
+{
+    if (!frame || frame->width <= 0 || frame->height <= 0) {
+        return QImage();
+    }
+
+#ifdef Q_OS_DARWIN
+    if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX && frame->data[3] != nullptr) {
+        CVPixelBufferRef pixelBuffer = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
+        CGImageRef cgImg = nullptr;
+        if (VTCreateCGImageFromCVPixelBuffer(pixelBuffer, nullptr, &cgImg) == noErr &&
+            cgImg != nullptr) {
+            const int w = static_cast<int>(CGImageGetWidth(cgImg));
+            const int h = static_cast<int>(CGImageGetHeight(cgImg));
+            QImage out(w, h, QImage::Format_RGBA8888);
+            out.fill(Qt::black);
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef ctx = CGBitmapContextCreate(
+                out.bits(), w, h, 8, out.bytesPerLine(), cs,
+                kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+            if (ctx != nullptr) {
+                CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
+                CGContextRelease(ctx);
+            }
+            if (cs != nullptr) {
+                CGColorSpaceRelease(cs);
+            }
+            CGImageRelease(cgImg);
+            return out;
+        }
+    }
+#endif
+
+    AVFrame* swFrame = nullptr;
+    const AVFrame* src = frame;
+    if (frame->hw_frames_ctx != nullptr) {
+        swFrame = av_frame_alloc();
+        if (!swFrame || av_hwframe_transfer_data(swFrame, frame, 0) < 0) {
+            av_frame_free(&swFrame);
+            return QImage();
+        }
+        swFrame->width = frame->width;
+        swFrame->height = frame->height;
+        src = swFrame;
+    }
+
+    QImage out(src->width, src->height, QImage::Format_RGBA8888);
+    SwsContext* sws = sws_getContext(src->width, src->height,
+                                     static_cast<AVPixelFormat>(src->format),
+                                     src->width, src->height,
+                                     AV_PIX_FMT_RGBA, SWS_BILINEAR,
+                                     nullptr, nullptr, nullptr);
+    if (sws != nullptr) {
+        uint8_t* dstData[4] = { out.bits(), nullptr, nullptr, nullptr };
+        int dstLinesize[4] = { static_cast<int>(out.bytesPerLine()), 0, 0, 0 };
+        sws_scale(sws, src->data, src->linesize, 0, src->height, dstData, dstLinesize);
+        sws_freeContext(sws);
+    } else {
+        out = QImage();
+    }
+
+    if (swFrame != nullptr) {
+        av_frame_free(&swFrame);
+    }
+    return out;
+}
+} // namespace
+
 void FFmpegVideoDecoder::decoderThreadProc()
 {
     while (!SDL_AtomicGet(&m_DecoderThreadShouldQuit)) {
@@ -2091,6 +2168,13 @@ void FFmpegVideoDecoder::decoderThreadProc()
 
                     m_ActiveWndVideoStats.decodedFrames++;
 
+                    if (Session::takeScreenshotRequest()) {
+                        QImage shot = captureDecodedFrameToImage(frame);
+                        if (!shot.isNull()) {
+                            Session::deliverCapturedScreenshot(std::move(shot));
+                        }
+                    }
+
                     // Queue the frame for rendering (or render now if pacer is disabled)
                     m_Pacer->submitFrame(frame);
                 }
@@ -2172,12 +2256,17 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 
     // Flip stats windows roughly every second
     if (LiGetMicroseconds() > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
+        VIDEO_STATS lastTwoWndStats = {};
+        addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
+        addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
+
+        const int liveFps = qRound(lastTwoWndStats.renderedFps > 0.1
+                                   ? lastTwoWndStats.renderedFps
+                                   : lastTwoWndStats.receivedFps);
+        Session::reportLiveTelemetry(static_cast<int>(lastTwoWndStats.lastRtt), liveFps);
+
         // Update overlay stats if it's enabled
         if (Session::get()->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
-            VIDEO_STATS lastTwoWndStats = {};
-            addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
-            addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
-
             stringifyVideoStats(lastTwoWndStats,
                                 Session::get()->getOverlayManager().getOverlayText(Overlay::OverlayDebug),
                                 Session::get()->getOverlayManager().getOverlayMaxTextLength());

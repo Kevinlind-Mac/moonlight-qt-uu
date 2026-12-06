@@ -93,6 +93,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     : m_MultiController(prefs.multiController), m_GamepadMouse(prefs.gamepadMouse),
       m_EnableDualSenseHaptics(enablePhysicalDualSenseHaptics),
       m_SwapMouseButtons(prefs.swapMouseButtons), m_SwapWinAltKeys(prefs.swapWinAltKeys),
+      m_MacCmdShortcuts(prefs.macCmdShortcuts),
       m_ReverseScrollDirection(prefs.reverseScrollDirection),
       m_SwapFaceButtons(prefs.swapFaceButtons), m_GamepadQuitCombo(prefs.gamepadQuitCombo),
       m_GamepadQuitEnabled(qgetenv("NO_GAMEPAD_QUIT") != "1"),

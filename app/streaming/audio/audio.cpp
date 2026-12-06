@@ -182,8 +182,8 @@ void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
 
     s_ActiveSession->m_AudioSampleCount++;
 
-    // If audio is muted, don't decode or play the audio
-    if (s_ActiveSession->m_AudioMuted) {
+    // If audio is muted (focus-loss mute or user toggle in floating menu), don't decode or play
+    if (s_ActiveSession->m_AudioMuted || s_ActiveSession->m_UserAudioMuted) {
         return;
     }
 

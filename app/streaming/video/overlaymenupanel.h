@@ -68,6 +68,42 @@ public:
         // Set bitrate to the kbps value carried in MenuItem::payload.
         // Handled inside the panel (slider row + presets); never dispatched.
         SetBitrate,
+        // UU-style window & live stream parameter controls
+        ExitFullScreenToWindowed,
+        ToggleAlwaysOnTop,
+        ToggleClientAudio,
+        ToggleHdr,
+        ToggleYUV444,
+        ToggleVsync,
+        ToggleFramePacing,
+        SetResolutionPreset,   // payload: "WxH"
+        SetFpsPreset,          // payload: "fps"
+        SetQualityPreset,      // payload: "WxH@fps:kbps"
+        SetWindowScale82,
+        SetWindowScale65,
+        SetWindowScale45,
+        SetWindowScale100,
+        SetWindowOpacity100,
+        SetWindowOpacity85,
+        SetWindowOpacity70,
+        SetWindowOpacity55,
+        ToggleViewOnlyMode,
+        ToggleMacCmdShortcuts,
+        ToggleFullscreenAutoTuck,
+        ToggleHideCapsuleInFullscreen,
+        CaptureStreamScreenshot,
+        SwitchRemoteScreenNext,
+        SwitchRemoteScreen1,
+        SwitchRemoteScreen2,
+        SwitchRemoteScreen3,
+        SendTaskManager,
+        SendShowDesktop,
+        SendFileExplorer,
+        SendAltTab,
+        SendWinShiftS,
+        SendCtrlAltDel,
+        SendLockWorkstation,
+        SendAltF4,
         SetMenuPlacementTop,
         SetMenuPlacementRight,
         SetMenuPlacementLeft,
@@ -121,6 +157,8 @@ public:
     // Fired when a bitrate adjustment settles (debounced while scrubbing,
     // immediate for preset taps). The value is in kbps.
     using BitrateChangeCallback = std::function<void(int)>;
+    // Fired when resolution / FPS / quality preset is selected (width, height, fps, kbps; 0 keeps current)
+    using StreamConfigChangeCallback = std::function<void(int width, int height, int fps, int bitrateKbps)>;
 
     explicit OverlayMenuPanel(QWindow* parent = nullptr,
                               OverlayWindowMode windowMode = OverlayWindowMode::Detached);
@@ -136,6 +174,9 @@ public:
     }
     void setBitrateChangeCallback(BitrateChangeCallback cb) {
         m_BitrateChangeCallback = std::move(cb);
+    }
+    void setStreamConfigChangeCallback(StreamConfigChangeCallback cb) {
+        m_StreamConfigChangeCallback = std::move(cb);
     }
 
     // Human-readable bitrate label shared with toast/log formatting.
@@ -173,6 +214,24 @@ public:
     void updateMenuPositionState(MenuAction activePlacementAction);
     void updateGamepadMouseState(bool enabled);
     void updateMouseState(bool absolute, bool localCursor, bool sunshineHost, bool captured);
+    void updateStreamingParamsState(bool isFullscreen,
+                                    int streamWidth,
+                                    int streamHeight,
+                                    int streamFps,
+                                    bool hdrEnabled,
+                                    bool yuv444Enabled,
+                                    bool vsyncEnabled,
+                                    bool framePacingEnabled,
+                                    bool statsOverlayEnabled,
+                                    bool clientAudioEnabled,
+                                    bool alwaysOnTop,
+                                    int windowScalePercent,
+                                    int windowOpacityPercent,
+                                    bool viewOnlyMode = false,
+                                    bool macCmdShortcuts = true,
+                                    bool fullscreenAutoTuck = true,
+                                    int liveRttMs = 0,
+                                    int liveFps = 0);
     void updateFileMappingState(FileMappingState state, const QString& detail);
     void updateRemoteUsbState(bool available,
                               RemoteUsbState state,
@@ -206,6 +265,7 @@ public:
 
 protected:
     void paintOverlay(QPainter& painter) override;
+    void navigateToLevel(int level);
     void mouseMoveEvent(QMouseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -264,12 +324,17 @@ private:
     };
 
     void buildMenuLevels();
-    void navigateToLevel(int level);
     void repositionWindow();
     void showInternal();     // shared show logic after geometry is set
     void schedulePointerOutsideCheck();
     void beginInteraction();
     void forceRepaint();     // synchronous repaint (requestUpdate is async on Windows)
+    int  itemsTopOffset() const;
+    QRect quickTileRect(int tileIdx, int contentWidth) const;
+    QRect qualityChipRect(int chipIdx, int contentWidth) const;
+    int  activeQualityChipIndex() const;
+    void triggerQuickTile(int tileIdx);
+    void triggerQualityChip(int chipIdx);
     int  itemAtPos(const QPoint& pos) const;
     void dispatchActionItem(const MenuItem& item);
 
@@ -310,6 +375,27 @@ private:
     RemoteUsbDeviceCallback m_RemoteUsbDeviceCallback;
     RemoteUsbReleaseCallback m_RemoteUsbReleaseCallback;
     BitrateChangeCallback m_BitrateChangeCallback;
+    StreamConfigChangeCallback m_StreamConfigChangeCallback;
+
+    // Live UU-style stream & window state
+    bool m_IsFullscreen = false;
+    int  m_StreamWidth = 1920;
+    int  m_StreamHeight = 1080;
+    int  m_StreamFps = 60;
+    bool m_HdrEnabled = false;
+    bool m_Yuv444Enabled = false;
+    bool m_VsyncEnabled = true;
+    bool m_FramePacingEnabled = false;
+    bool m_StatsOverlayEnabled = false;
+    bool m_ClientAudioEnabled = true;
+    bool m_AlwaysOnTop = false;
+    bool m_ViewOnlyMode = false;
+    bool m_MacCmdShortcuts = true;
+    bool m_FullscreenAutoTuck = true;
+    int  m_LiveRttMs = 0;
+    int  m_LiveFps = 0;
+    int  m_WindowScalePercent = 82;
+    int  m_WindowOpacityPercent = 100;
 
     // Bitrate slider state. m_BitrateKbps is the on-screen value;
     // m_CommittedBitrateKbps is the last value sent to the callback.

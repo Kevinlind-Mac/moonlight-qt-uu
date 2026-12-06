@@ -320,6 +320,8 @@ public:
     Q_PROPERTY(bool backgroundSetupCompleted READ backgroundSetupCompleted WRITE setBackgroundSetupCompleted NOTIFY backgroundSetupCompletedChanged)
     Q_PROPERTY(bool swapMouseButtons MEMBER swapMouseButtons NOTIFY mouseButtonsChanged)
     Q_PROPERTY(bool swapWinAltKeys MEMBER swapWinAltKeys NOTIFY swapWinAltKeysChanged)
+    Q_PROPERTY(bool macCmdShortcuts MEMBER macCmdShortcuts NOTIFY macCmdShortcutsChanged)
+    Q_PROPERTY(bool fullscreenAutoTuck MEMBER fullscreenAutoTuck NOTIFY fullscreenAutoTuckChanged)
     Q_PROPERTY(bool muteOnFocusLoss MEMBER muteOnFocusLoss NOTIFY muteOnFocusLossChanged)
     Q_PROPERTY(bool backgroundGamepad MEMBER backgroundGamepad NOTIFY backgroundGamepadChanged)
     Q_PROPERTY(bool enableGamepadUiNavigation READ gamepadUiNavigationEnabled WRITE
@@ -395,6 +397,8 @@ public:
     bool showPerformanceOverlay;
     bool swapMouseButtons;
     bool swapWinAltKeys;
+    bool macCmdShortcuts;
+    bool fullscreenAutoTuck;
     bool muteOnFocusLoss;
     bool backgroundGamepad;
     bool enableGamepadUiNavigation;
@@ -488,6 +492,8 @@ signals:
     void showPerformanceOverlayChanged();
     void mouseButtonsChanged();
     void swapWinAltKeysChanged();
+    void macCmdShortcutsChanged();
+    void fullscreenAutoTuckChanged();
     void muteOnFocusLossChanged();
     void backgroundGamepadChanged();
     void enableGamepadUiNavigationChanged();

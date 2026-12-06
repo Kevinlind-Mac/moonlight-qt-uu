@@ -9,7 +9,7 @@ constexpr auto LocalStateFileName = "overlay-button-placement.ini";
 constexpr auto LocalStateVersionKey = "meta/version";
 constexpr auto NormalizedXKey = "position/normalizedX";
 constexpr auto NormalizedYKey = "position/normalizedY";
-constexpr int LocalStateVersion = 1;
+constexpr int LocalStateVersion = 2;
 
 struct AxisBounds
 {
@@ -49,6 +49,31 @@ QPoint OverlayButtonPlacement::defaultPosition(const QRect& parentGeometry,
                                                int margin)
 {
     return resolve(QPointF(1.0, 0.0), parentGeometry, buttonSize, margin);
+}
+
+QPoint OverlayButtonPlacement::defaultTopCenterPosition(const QRect& parentGeometry,
+                                                        const QSize& buttonSize,
+                                                        int margin)
+{
+    return resolve(QPointF(0.5, 0.0), parentGeometry, buttonSize, margin);
+}
+
+QPointF OverlayButtonPlacement::snapNormalizedToEdge(const QPointF& normalizedPosition)
+{
+    qreal x = qBound<qreal>(0.0, normalizedPosition.x(), 1.0);
+    qreal y = qBound<qreal>(0.0, normalizedPosition.y(), 1.0);
+    constexpr qreal kSnapThreshold = 0.09;
+    if (x <= kSnapThreshold) {
+        x = 0.0;
+    } else if (x >= 1.0 - kSnapThreshold) {
+        x = 1.0;
+    }
+    if (y <= kSnapThreshold) {
+        y = 0.0;
+    } else if (y >= 1.0 - kSnapThreshold) {
+        y = 1.0;
+    }
+    return QPointF(x, y);
 }
 
 QPoint OverlayButtonPlacement::clamp(const QPoint& position,

@@ -58,10 +58,13 @@ Column {
                                      val: StreamingPreferences.WM_WINDOWED
                                  })
 
-                    // Set the recommended option based on the OS
+                    // Set the recommended option based on the OS (macOS defaults to UU-style Windowed mode)
+                    var preferredWm = SystemProperties.isDarwin
+                            ? StreamingPreferences.WM_WINDOWED
+                            : StreamingPreferences.recommendedFullScreenMode
                     for (var i = 0; i < model.count; i++) {
                         var thisWm = model.get(i).val;
-                        if (thisWm === StreamingPreferences.recommendedFullScreenMode) {
+                        if (thisWm === preferredWm) {
                             model.get(i).text += " " + qsTr("(Recommended)")
                             model.move(i, 0, 1)
                             break

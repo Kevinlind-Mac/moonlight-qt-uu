@@ -7,6 +7,8 @@
 #include <QCoreApplication>
 #include <QCursor>
 #include <QFontMetrics>
+#include <QLocale>
+#include <QPainterPath>
 #include <QtMath>
 #include <algorithm>
 #include <memory>
@@ -14,15 +16,49 @@
 namespace {
 constexpr qint64 PointerGracePeriodMs = 300;
 constexpr int PointerCheckIntervalMs = 150;
-// Raster counterpart of gui/theme/Theme.qml (same palette and hard edges).
-const QColor MenuSurface("#171A20");
-const QColor MenuHover("#1F232B");
-const QColor MenuLine("#3C434E");
-const QColor MenuText("#EEF0EC");
-const QColor MenuDim("#AEB3AB");
-const QColor MenuFaint("#7E858E");
-const QColor MenuAccent("#39C5BB");
-const QColor MenuDanger("#FF876F");
+constexpr int kQuickBarHeight = 64;
+constexpr int kQualityBarHeight = 38;
+
+bool isChineseLocale()
+{
+    return QLocale().language() == QLocale::Chinese ||
+           QLocale::system().name().startsWith(QStringLiteral("zh"));
+}
+
+QString uiText(const char* zhText, const QString& fallbackEn)
+{
+    return isChineseLocale() ? QString::fromUtf8(zhText) : fallbackEn;
+}
+
+struct QualityChipSpec
+{
+    const char* zhName;
+    const char* enName;
+    int width;
+    int height;
+    int fps;
+    int bitrateKbps;
+};
+
+constexpr QualityChipSpec kQualityChips[5] = {
+    { "省流", "Eco",   1280,  720,  60,   8000 },
+    { "高清", "1080P", 1920, 1080,  60,  20000 },
+    { "超清", "2K",    2560, 1440,  60,  45000 },
+    { "蓝光", "4K",    3840, 2160,  60,  85000 },
+    { "原画", "Ultra", 3840, 2160, 144, 150000 },
+};
+
+// UU远程风格深色圆角毛玻璃色板
+const QColor MenuSurface("#161A23");
+const QColor MenuCardBg("#1E2430");
+const QColor MenuHover("#252D3D");
+const QColor MenuLine("#2E3748");
+const QColor MenuText("#F1F5F9");
+const QColor MenuDim("#94A3B8");
+const QColor MenuFaint("#64748B");
+const QColor MenuAccent("#2DD4BF");
+const QColor MenuAccentSoft(45, 212, 191, 38);
+const QColor MenuDanger("#FB7185");
 
 // Piecewise-linear bitrate scale. Values are Kbps.
 constexpr int kBitrateMinKbps = 500;
@@ -108,12 +144,11 @@ OverlayMenuPanel::OverlayMenuPanel(QWindow* parent, OverlayWindowMode windowMode
     setFormat(fmt);
 
     // Logical (unscaled) values — Qt 6 handles DPI automatically
-    // Match the application's square industrial panels.
-    m_ItemHeight   = 38;
-    m_Padding      = 4;
-    m_MenuWidth    = 320;
-    m_ShadowMargin = 8;
-    m_TitleHeight  = 32;
+    m_ItemHeight   = 35;
+    m_Padding      = 6;
+    m_MenuWidth    = 364;
+    m_ShadowMargin = 10;
+    m_TitleHeight  = 36;
     m_IconAreaWidth = 28;
 
     m_LabelFont.setFamilies(UiFont::familyChain(QStringLiteral("Manrope")));
@@ -133,7 +168,9 @@ OverlayMenuPanel::OverlayMenuPanel(QWindow* parent, OverlayWindowMode windowMode
     for (const QString& name : { QStringLiteral("tb-settings"), QStringLiteral("menu-position"),
                                  QStringLiteral("menu-bitrate"), QStringLiteral("menu-files"),
                                  QStringLiteral("cat-peripherals"), QStringLiteral("cat-input"),
-                                 QStringLiteral("cat-display"), QStringLiteral("menu-microphone"),
+                                 QStringLiteral("cat-display"), QStringLiteral("cat-audio"),
+                                 QStringLiteral("cat-ui"), QStringLiteral("cat-host"),
+                                 QStringLiteral("menu-microphone"),
                                  QStringLiteral("cat-gamepad"), QStringLiteral("menu-close"),
                                  QStringLiteral("menu-next"), QStringLiteral("tb-back") }) {
         m_MenuIcons.insert(name, QIcon(QStringLiteral(":/res/fluent/%1.svg").arg(name)));
@@ -214,94 +251,267 @@ void OverlayMenuPanel::forceRepaint()
 // Menu structure
 // ---------------------------------------------------------------------------
 
+int OverlayMenuPanel::itemsTopOffset() const
+{
+    if (m_CurrentLevel == 0) {
+        return m_TitleHeight + kQuickBarHeight + kQualityBarHeight + m_Padding;
+    }
+    return m_TitleHeight + m_Padding;
+}
+
+QRect OverlayMenuPanel::quickTileRect(int tileIdx, int contentWidth) const
+{
+    const int padX = 12;
+    const int gap = 5;
+    const int totalW = contentWidth - padX * 2;
+    const int tileW = (totalW - gap * 4) / 5;
+    const int tileX = padX + tileIdx * (tileW + gap);
+    const int tileY = m_TitleHeight + 6;
+    return QRect(tileX, tileY, tileW, kQuickBarHeight - 10);
+}
+
+QRect OverlayMenuPanel::qualityChipRect(int chipIdx, int contentWidth) const
+{
+    const int padX = 12;
+    const int gap = 5;
+    const int totalW = contentWidth - padX * 2;
+    const int chipW = (totalW - gap * 4) / 5;
+    const int chipX = padX + chipIdx * (chipW + gap);
+    const int chipY = m_TitleHeight + kQuickBarHeight + 4;
+    return QRect(chipX, chipY, chipW, kQualityBarHeight - 10);
+}
+
+int OverlayMenuPanel::activeQualityChipIndex() const
+{
+    for (int i = 0; i < 5; ++i) {
+        if (m_StreamWidth == kQualityChips[i].width &&
+            m_StreamHeight == kQualityChips[i].height) {
+            if (kQualityChips[i].width == 3840) {
+                if (i == 4 && m_StreamFps >= 100) return 4;
+                if (i == 3 && m_StreamFps < 100) return 3;
+            } else {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+void OverlayMenuPanel::triggerQuickTile(int tileIdx)
+{
+    switch (tileIdx) {
+    case 0: // 退回窗口 / 进入全屏
+        closeMenu();
+        if (m_ActionCallback) {
+            m_ActionCallback(m_IsFullscreen
+                             ? MenuAction::ExitFullScreenToWindowed
+                             : MenuAction::ToggleFullScreen);
+        }
+        break;
+    case 1: // 小窗置顶
+        m_AlwaysOnTop = !m_AlwaysOnTop;
+        buildMenuLevels();
+        forceRepaint();
+        if (m_ActionCallback) {
+            m_ActionCallback(MenuAction::ToggleAlwaysOnTop);
+        }
+        break;
+    case 2: // 只看模式（防误触）
+        m_ViewOnlyMode = !m_ViewOnlyMode;
+        buildMenuLevels();
+        forceRepaint();
+        if (m_ActionCallback) {
+            m_ActionCallback(MenuAction::ToggleViewOnlyMode);
+        }
+        break;
+    case 3: // 游戏鼠标 / 自由鼠标
+        closeMenu();
+        if (m_ActionCallback) {
+            m_ActionCallback(MenuAction::ToggleMouseMode);
+        }
+        break;
+    case 4: // 无损画面截图
+        closeMenu();
+        if (m_ActionCallback) {
+            m_ActionCallback(MenuAction::CaptureStreamScreenshot);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void OverlayMenuPanel::triggerQualityChip(int chipIdx)
+{
+    if (chipIdx < 0 || chipIdx >= 5) return;
+    const auto& spec = kQualityChips[chipIdx];
+    m_StreamWidth = spec.width;
+    m_StreamHeight = spec.height;
+    m_StreamFps = spec.fps;
+    m_BitrateKbps = spec.bitrateKbps;
+    m_CommittedBitrateKbps = spec.bitrateKbps;
+    closeMenu();
+    if (m_StreamConfigChangeCallback) {
+        m_StreamConfigChangeCallback(spec.width, spec.height, spec.fps, spec.bitrateKbps);
+    }
+}
+
 void OverlayMenuPanel::buildMenuLevels()
 {
     m_MenuLevels.clear();
+    const QString checkMark = QString::fromUtf8("\342\234\223");
 
-    // === Level 0: Top-level categories ===
+    // === Level 0: UU远程风格串流控制中心 ===
     MenuLevel top;
-    top.title = tr("Overlay Menu");
-    top.items.push_back({tr("Quick Actions"), QString(),  MenuItemType::SubMenu,
-                         MenuAction::MenuActionMax, 1, true, false, false});
-    top.items.push_back({tr("Menu Position"), QString(), MenuItemType::SubMenu,
-                         MenuAction::MenuActionMax, 3, true, false, false});
-    top.items.push_back({tr("Bitrate"),       QString(),  MenuItemType::SubMenu,
-                         MenuAction::MenuActionMax, 2, true, false, false});
-    const bool separatorAfterHostFiles =
-#ifdef MOONLIGHT_ENABLE_FUNCTION_TESTS
-            false;
-#else
-            !m_RemoteUsbAvailable;
+    top.title = uiText("串流控制中心", tr("Stream Control Center"));
+
+    // Row 0: 内联实时码率滑块（无需进入子菜单直接拉动！）
+    top.items.push_back({QString(), QString(), MenuItemType::Slider,
+                         MenuAction::MenuActionMax, 0, true, false, true});
+
+    // Row 1: 分辨率与帧率
+    const QString resFpsSummary = QString::fromUtf8("%1 × %2 · %3%4")
+            .arg(m_StreamWidth)
+            .arg(m_StreamHeight)
+            .arg(m_StreamFps)
+            .arg(uiText("帧", QStringLiteral("fps")));
+    top.items.push_back({uiText("分辨率与帧率", tr("Resolution & FPS")),
+                         resFpsSummary, MenuItemType::SubMenu,
+                         MenuAction::MenuActionMax, 6, true, false, false});
+
+    // Row 2: 画质与色彩增强
+    QStringList colorTags;
+    colorTags << (m_HdrEnabled ? QStringLiteral("HDR") : QStringLiteral("SDR"));
+    colorTags << (m_Yuv444Enabled ? uiText("真彩", QStringLiteral("4:4:4")) : QStringLiteral("4:2:0"));
+    if (m_StatsOverlayEnabled) {
+        colorTags << QStringLiteral("HUD");
+    }
+    top.items.push_back({uiText("色彩与画质增强", tr("Color & Quality")),
+                         colorTags.join(QString::fromUtf8(" · ")), MenuItemType::SubMenu,
+                         MenuAction::MenuActionMax, 7, true, false, false});
+
+    // Row 3: 窗口与小窗透明度设置
+    QString winSummary;
+    if (m_IsFullscreen) {
+        winSummary = uiText("全屏模式", tr("Fullscreen"));
+    } else {
+        winSummary = QStringLiteral("%1%2")
+                .arg(m_WindowScalePercent == 100
+                     ? QStringLiteral("1:1")
+                     : QString::number(m_WindowScalePercent) + QStringLiteral("%"))
+                .arg(m_WindowOpacityPercent < 100
+                     ? QString::fromUtf8(" · %1%透").arg(m_WindowOpacityPercent)
+                     : QString());
+    }
+    if (m_ViewOnlyMode) {
+        winSummary += uiText(" · 只看", QStringLiteral(" · Lock"));
+    }
+    top.items.push_back({uiText("窗口与小窗设置", tr("Window Settings")),
+                         winSummary, MenuItemType::SubMenu,
+                         MenuAction::MenuActionMax, 8, true, false, true});
+
+    // Row 4: 远端系统指令与多屏切换（UU远程核心效率工具箱）
+    top.items.push_back({uiText("远端指令与多屏切换", tr("Remote Keys & Screens")),
+                         uiText("切屏 · 任务管理器", QStringLiteral("Screens · Keys")),
+                         MenuItemType::SubMenu,
+                         MenuAction::MenuActionMax, 9, true, false, false});
+
+#ifdef Q_OS_DARWIN
+    // Row 5: Mac Command ⌘ 智能快捷键映射
+    top.items.push_back({uiText("使用 Mac 快捷键 (⌘ → Ctrl)", tr("Mac ⌘ Shortcuts")),
+                         QString(), MenuItemType::Toggle,
+                         MenuAction::ToggleMacCmdShortcuts, 0, true, m_MacCmdShortcuts, true});
 #endif
-    top.items.push_back({tr("Host Files"),    m_FileMappingDetail, MenuItemType::Action,
+
+    // 声音与麦克风即时开关
+    top.items.push_back({uiText("本机播放声音", tr("Play Host Audio")),
+                         QString(), MenuItemType::Toggle,
+                         MenuAction::ToggleClientAudio, 0, true, m_ClientAudioEnabled, false});
+    top.items.push_back({uiText("麦克风透传", tr("Microphone")),
+                         QString(), MenuItemType::Toggle,
+                         MenuAction::ToggleMicrophone, 0, true, false, true});
+
+    // 鼠标与外设
+    top.items.push_back({uiText("鼠标模式", tr("Mouse")),
+                         m_AbsoluteMouse ? uiText("桌面自由", tr("Desktop")) : uiText("游戏锁定", tr("Game")),
+                         MenuItemType::SubMenu, MenuAction::MenuActionMax, 4, true, false, false});
+
+    // 远端文件共享
+    top.items.push_back({uiText("远端文件共享", tr("Host Files")),
+                         m_FileMappingDetail, MenuItemType::Action,
                          MenuAction::ShowHostFiles, 0, true,
                          m_FileMappingState == FileMappingState::Available ||
                          m_FileMappingState == FileMappingState::Open,
-                         separatorAfterHostFiles});
+                         false});
+
     if (m_RemoteUsbAvailable) {
         top.items.push_back(
-            { tr("USB Devices"),
+            { uiText("USB 外设转发", tr("USB Devices")),
               m_RemoteUsbNeedsActivation ? tr("Activate device") : m_RemoteUsbDetail,
-              MenuItemType::SubMenu, MenuAction::MenuActionMax, 5, true, false,
-#ifdef MOONLIGHT_ENABLE_FUNCTION_TESTS
-              false });
-#else
-              true });
-#endif
+              MenuItemType::SubMenu, MenuAction::MenuActionMax, 5, true, false, false });
     }
 #ifdef MOONLIGHT_ENABLE_FUNCTION_TESTS
     top.items.push_back({tr("Function Tests"),
                          tr("Developer"),
                          MenuItemType::Action,
-                         MenuAction::OpenStylusReplayPanel, 0, true, false, true});
+                         MenuAction::OpenStylusReplayPanel, 0, true, false, false});
 #endif
-    top.items.push_back({ tr("Mouse"), QString(), MenuItemType::SubMenu, MenuAction::MenuActionMax,
-                          4, true, false, false });
-    top.items.push_back({tr("Toggle Fullscreen"), QString(), MenuItemType::Action,
-                         MenuAction::ToggleFullScreen, 0, true, false, false});
-    top.items.push_back({tr("Microphone"),    QString(),  MenuItemType::Toggle,
-                         MenuAction::ToggleMicrophone, 0, true, false, !m_HasGamepads}); // separator if no gamepad item follows
-    // Only show Gamepad Mouse toggle when a gamepad is actually connected
     if (m_HasGamepads) {
-        top.items.push_back({tr("Gamepad Mouse"), QString(),  MenuItemType::Toggle,
-                             MenuAction::ToggleGamepadMouse, 0, true, false, true}); // separator
+        top.items.push_back({uiText("手柄模拟鼠标", tr("Gamepad Mouse")),
+                             QString(), MenuItemType::Toggle,
+                             MenuAction::ToggleGamepadMouse, 0, true, false, false});
     }
-    top.items.push_back({ tr("Disconnect"), m_HasGamepads ? m_QuitComboGlyphs : QString(),
-                          MenuItemType::Action, MenuAction::Quit, 0, true, false, false });
+
+    // 更多操作与断开返回列表
+    top.items.push_back({uiText("更多操作与悬浮球设置", tr("Quick Actions")),
+                         QString(), MenuItemType::SubMenu,
+                         MenuAction::MenuActionMax, 1, true, false, true});
+    top.items.push_back({uiText("断开并返回主界面（远端保持运行）", tr("Disconnect to Launcher")),
+                         QString(), MenuItemType::Action,
+                         MenuAction::Quit, 0, true, false, false});
     m_MenuLevels.push_back(top);
 
-    // === Level 1: Quick Actions (keyboard shortcuts) ===
+    // === Level 1: 更多快捷操作 ===
     MenuLevel shortcuts;
-    shortcuts.title = tr("Quick Actions");
-    shortcuts.items.push_back({tr("Quit Moonlight"),      "Ctrl+Alt+Shift+E", MenuItemType::Action,
-                               MenuAction::QuitAndExit,           0, true, false, true});
+    shortcuts.title = uiText("更多快捷操作", tr("Quick Actions"));
+    shortcuts.items.push_back({uiText("码率预设档位", tr("Bitrate")),
+                               formatBitrateKbps(m_BitrateKbps), MenuItemType::SubMenu,
+                               MenuAction::MenuActionMax, 2, true, false, false});
+    shortcuts.items.push_back({uiText("悬浮球与触发方式", tr("Menu Position")),
+                               QString(), MenuItemType::SubMenu,
+                               MenuAction::MenuActionMax, 3, true, false, true});
     QString statsDetail = QStringLiteral("Ctrl+Alt+Shift+S");
     if (m_HasGamepads) {
-        // 手柄组合键与键盘快捷键并列展示,按键名按实体手柄风格显示;
-        // swapFaceButtons 时同样补偿到实际要按的物理键
         const int statsFace = m_SwapFaceButtons ? 3 : 2;
         statsDetail += QString::fromUtf8(" \xc2\xb7 ") + gamepadSelectButtonName(m_GamepadUiStyle) +
                        QStringLiteral("+") + gamepadLeftShoulderName(m_GamepadUiStyle) +
                        QStringLiteral("+") + gamepadRightShoulderName(m_GamepadUiStyle) +
                        QStringLiteral("+") + gamepadFaceButtonGlyph(m_GamepadUiStyle, statsFace);
     }
-    shortcuts.items.push_back({ tr("Performance Stats"), statsDetail, MenuItemType::Action,
-                                MenuAction::ToggleStatsOverlay, 0, true, false, true });
-    shortcuts.items.push_back({ tr("Minimize"), "Ctrl+Alt+Shift+D", MenuItemType::Action,
+    shortcuts.items.push_back({ uiText("切换网络状态悬浮窗", tr("Performance Stats")), statsDetail, MenuItemType::Action,
+                                MenuAction::ToggleStatsOverlay, 0, true, false, false });
+    shortcuts.items.push_back({ uiText("无损截取当前画面（复制并存图）", tr("Capture Stream Frame")), "Ctrl+Option+S", MenuItemType::Action,
+                                MenuAction::CaptureStreamScreenshot, 0, true, false, false });
+    shortcuts.items.push_back({ uiText("粘贴本机剪贴板文本", tr("Paste Clipboard")), "Ctrl+Alt+Shift+V", MenuItemType::Action,
+                                MenuAction::PasteText, 0, true, false, false });
+    shortcuts.items.push_back({ uiText("全屏下显隐悬浮胶囊", tr("Show/Hide Capsule")), "Ctrl+Option+G", MenuItemType::Action,
+                                MenuAction::ToggleHideCapsuleInFullscreen, 0, true, false, false });
+    shortcuts.items.push_back({ uiText("最小化串流窗口", tr("Minimize")), "Ctrl+Alt+Shift+D", MenuItemType::Action,
                                 MenuAction::ToggleMinimize, 0, true, false, true });
-    shortcuts.items.push_back({tr("Paste Clipboard"),     "Ctrl+Alt+Shift+V", MenuItemType::Action,
-                               MenuAction::PasteText,             0, true, false, false});
-    shortcuts.items.push_back({tr("Pointer Region Lock"), "Ctrl+Alt+Shift+L", MenuItemType::Action,
-                               MenuAction::TogglePointerRegionLock, 0, true, false, false});
+    shortcuts.items.push_back({ uiText("断开并返回主界面（远端保持运行）", tr("Disconnect")),
+                                m_HasGamepads ? m_QuitComboGlyphs : QStringLiteral("Ctrl+Alt+Shift+Q"),
+                                MenuItemType::Action, MenuAction::Quit, 0, true, false, false });
+    shortcuts.items.push_back({ uiText("关闭远端游戏并断开", tr("Quit Moonlight")), "Ctrl+Alt+Shift+E", MenuItemType::Action,
+                                MenuAction::QuitAndExit, 0, true, false, false });
     m_MenuLevels.push_back(shortcuts);
 
     // === Level 2: Bitrate (piecewise-linear scrubber row + presets) ===
     MenuLevel bitrate;
-    bitrate.title = tr("Bitrate");
+    bitrate.title = uiText("码率调节", tr("Bitrate"));
     bitrate.items.push_back({QString(), QString(), MenuItemType::Slider,
                              MenuAction::MenuActionMax, 0, true, false, true});
     static const int kBitratePresets[] = {
-        1000, 2000, 5000, 10000, 20000, 30000, 50000, 100000
+        1000, 2000, 5000, 10000, 20000, 30000, 50000, 100000, 150000
     };
     for (int kbps : kBitratePresets) {
         bitrate.items.push_back({formatBitrateKbps(kbps), QString(), MenuItemType::Action,
@@ -312,23 +522,23 @@ void OverlayMenuPanel::buildMenuLevels()
 
     // === Level 3: Overlay menu placement ===
     MenuLevel placement;
-    placement.title = tr("Menu Position");
-    placement.items.push_back({tr("Top edge"), QString(), MenuItemType::Action,
+    placement.title = uiText("悬浮球位置", tr("Menu Position"));
+    placement.items.push_back({uiText("UU风格可拖拽悬浮胶囊（推荐）", tr("Floating button")), QString(), MenuItemType::Action,
+                               MenuAction::SetMenuPlacementButton, 0, true, false, true});
+    placement.items.push_back({uiText("顶部边缘触碰呼出", tr("Top edge")), QString(), MenuItemType::Action,
                                MenuAction::SetMenuPlacementTop, 0, true, false, false});
-    placement.items.push_back({tr("Right edge"), QString(), MenuItemType::Action,
+    placement.items.push_back({uiText("右侧边缘触碰呼出", tr("Right edge")), QString(), MenuItemType::Action,
                                MenuAction::SetMenuPlacementRight, 0, true, false, false});
-    placement.items.push_back({tr("Left edge"), QString(), MenuItemType::Action,
+    placement.items.push_back({uiText("左侧边缘触碰呼出", tr("Left edge")), QString(), MenuItemType::Action,
                                MenuAction::SetMenuPlacementLeft, 0, true, false, false});
-    placement.items.push_back({tr("Floating button"), QString(), MenuItemType::Action,
-                               MenuAction::SetMenuPlacementButton, 0, true, false, false});
-    placement.items.push_back({tr("Disabled"), QString(), MenuItemType::Action,
+    placement.items.push_back({uiText("隐藏（使用 Ctrl+Option+M 呼出）", tr("Disabled")), QString(), MenuItemType::Action,
                                MenuAction::SetMenuPlacementDisabled, 0, true, false, false});
     m_MenuLevels.push_back(placement);
 
-    // === Level 4: Mouse actions. Shortcut details are rendered as a second line. ===
+    // === Level 4: Mouse actions ===
     MenuLevel mouse;
-    mouse.title = tr("Mouse");
-    mouse.items.push_back({ MouseModeStatus::mouseMode(m_AbsoluteMouse), "Ctrl+Alt+Shift+M",
+    mouse.title = uiText("鼠标与指针模式", tr("Mouse"));
+    mouse.items.push_back({ MouseModeStatus::mouseMode(m_AbsoluteMouse), "Ctrl+Option+Enter / Ctrl+Alt+Shift+M",
                             MenuItemType::Action, MenuAction::ToggleMouseMode, 0, true, false,
                             false });
     mouse.items.push_back({ MouseModeStatus::cursorMode(m_LocalCursor), "Ctrl+Alt+Shift+C",
@@ -337,16 +547,20 @@ void OverlayMenuPanel::buildMenuLevels()
     mouse.items.push_back({ tr("Toggle Sunshine cursor"), "Ctrl+Alt+Shift+N", MenuItemType::Action,
                             MenuAction::ToggleHostCursor, 0, m_SunshineCursorShortcut, false,
                             false });
-    mouse.items.push_back({ m_MouseCaptured ? tr("Ungrab Mouse") : tr("Capture Mouse"),
+    mouse.items.push_back({ m_MouseCaptured ? uiText("立即释放鼠标锁定", tr("Ungrab Mouse"))
+                                            : uiText("重新捕获鼠标", tr("Capture Mouse")),
                             "Ctrl+Alt+Shift+Z", MenuItemType::Action, MenuAction::UngrabInput, 0,
-                            true, false, false });
+                            true, false, true });
+    mouse.items.push_back({ uiText("鼠标边界锁定（多屏防滑出）", tr("Pointer Region Lock")),
+                            "Ctrl+Alt+Shift+L", MenuItemType::Action,
+                            MenuAction::TogglePointerRegionLock, 0, true, false, false });
     m_MenuLevels.push_back(std::move(mouse));
 
-    // === Level 5: Remote USB devices ===
-    if (m_RemoteUsbAvailable) {
+    // === Level 5: Remote USB devices (fixed index 5) ===
+    {
         MenuLevel usb;
-        usb.title = tr("USB Devices");
-        if (m_RemoteUsbDevices.empty()) {
+        usb.title = uiText("USB 外设转发", tr("USB Devices"));
+        if (!m_RemoteUsbAvailable || m_RemoteUsbDevices.empty()) {
             const QString emptyDetail =
                 m_RemoteUsbState == RemoteUsbState::Discovering
                     ? tr("Scanning") : tr("No devices found");
@@ -354,8 +568,7 @@ void OverlayMenuPanel::buildMenuLevels()
                                  MenuItemType::Action,
                                  MenuAction::MenuActionMax, 0, false, false,
                                  false});
-        }
-        else {
+        } else {
             for (const RemoteUsbDevice& device : m_RemoteUsbDevices) {
                 const bool active = !m_RemoteUsbActiveDeviceId.isEmpty() &&
                                     device.id == m_RemoteUsbActiveDeviceId;
@@ -405,13 +618,210 @@ void OverlayMenuPanel::buildMenuLevels()
         m_MenuLevels.push_back(std::move(usb));
     }
 
+    // === Level 6: 分辨率与帧率 ===
+    {
+        MenuLevel resFps;
+        resFps.title = uiText("分辨率与帧率（无缝重连生效）", tr("Resolution & FPS"));
+        struct ResOption { const char* label; int w; int h; };
+        static const ResOption kResOptions[4] = {
+            { "3840 × 2160  (4K UHD)",    3840, 2160 },
+            { "2560 × 1440  (2K QHD)",    2560, 1440 },
+            { "1920 × 1080  (1080P FHD)", 1920, 1080 },
+            { "1280 × 720   (720P HD)",   1280,  720 },
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            const bool active = (m_StreamWidth == kResOptions[i].w && m_StreamHeight == kResOptions[i].h);
+            resFps.items.push_back({
+                QString::fromUtf8(kResOptions[i].label),
+                active ? checkMark : QString(),
+                MenuItemType::Action,
+                MenuAction::SetResolutionPreset,
+                0, true, active,
+                i == 3,
+                QStringLiteral("%1x%2").arg(kResOptions[i].w).arg(kResOptions[i].h)
+            });
+        }
+        static const int kFpsOptions[] = { 144, 120, 90, 60, 30 };
+        for (int fpsVal : kFpsOptions) {
+            const bool active = (m_StreamFps == fpsVal);
+            resFps.items.push_back({
+                uiText("帧率上限：", tr("Frame Limit: ")) + QStringLiteral("%1 FPS").arg(fpsVal),
+                active ? checkMark : QString(),
+                MenuItemType::Action,
+                MenuAction::SetFpsPreset,
+                0, true, active, false,
+                QString::number(fpsVal)
+            });
+        }
+        m_MenuLevels.push_back(std::move(resFps));
+    }
+
+    // === Level 7: 色彩与画质增强 ===
+    {
+        MenuLevel quality;
+        quality.title = uiText("色彩与画质增强", tr("Color & Quality"));
+        quality.items.push_back({uiText("HDR 高动态范围", tr("Enable HDR")),
+                                 QString(), MenuItemType::Toggle,
+                                 MenuAction::ToggleHdr, 0, true, m_HdrEnabled, false});
+        quality.items.push_back({uiText("真彩模式 (YUV 4:4:4 无损文字)", tr("YUV 4:4:4 True Color")),
+                                 QString(), MenuItemType::Toggle,
+                                 MenuAction::ToggleYUV444, 0, true, m_Yuv444Enabled, true});
+        quality.items.push_back({uiText("垂直同步 (V-Sync 防撕裂)", tr("V-Sync")),
+                                 QString(), MenuItemType::Toggle,
+                                 MenuAction::ToggleVsync, 0, true, m_VsyncEnabled, false});
+        quality.items.push_back({uiText("帧率平滑 (Frame Pacing)", tr("Frame Pacing")),
+                                 QString(), MenuItemType::Toggle,
+                                 MenuAction::ToggleFramePacing, 0, m_VsyncEnabled,
+                                 m_VsyncEnabled && m_FramePacingEnabled, true});
+        quality.items.push_back({uiText("常驻显示网络与解码状态 (HUD)", tr("Always Show Network Stats")),
+                                 QString(), MenuItemType::Toggle,
+                                 MenuAction::ToggleStatsOverlay, 0, true, m_StatsOverlayEnabled, false});
+        m_MenuLevels.push_back(std::move(quality));
+    }
+
+    // === Level 8: 窗口与小窗设置 ===
+    {
+        MenuLevel win;
+        win.title = uiText("窗口与小窗设置", tr("Window Settings"));
+        if (m_IsFullscreen) {
+            win.items.push_back({uiText("↙ 立即退回窗口化界面", tr("Exit Fullscreen to Windowed")),
+                                 QStringLiteral("Ctrl+Opt+Enter"), MenuItemType::Action,
+                                 MenuAction::ExitFullScreenToWindowed, 0, true, false, true});
+        } else {
+            win.items.push_back({uiText("⛶ 进入全屏模式", tr("Enter Fullscreen")),
+                                 QStringLiteral("Ctrl+Opt+Enter"), MenuItemType::Action,
+                                 MenuAction::ToggleFullScreen, 0, true, false, true});
+        }
+        win.items.push_back({uiText("窗口尺寸：自适应桌面 (82%)", tr("Adaptive Size (82%)")),
+                             (!m_IsFullscreen && m_WindowScalePercent == 82) ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowScale82, 0, true, false, false});
+        win.items.push_back({uiText("窗口尺寸：中等窗口 (65%)", tr("Medium Window (65%)")),
+                             (!m_IsFullscreen && m_WindowScalePercent == 65) ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowScale65, 0, true, false, false});
+        win.items.push_back({uiText("窗口尺寸：紧凑小窗 (45%)", tr("Small Window (45%)")),
+                             (!m_IsFullscreen && m_WindowScalePercent == 45) ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowScale45, 0, true, false, false});
+        win.items.push_back({uiText("窗口尺寸：实际大小 1:1", tr("Original Size 1:1")),
+                             (!m_IsFullscreen && m_WindowScalePercent == 100) ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowScale100, 0, true, false, true});
+        win.items.push_back({uiText("小窗置顶模式 (Always on Top)", tr("Pin Window on Top")),
+                             QString(), MenuItemType::Toggle,
+                             MenuAction::ToggleAlwaysOnTop, 0, true, m_AlwaysOnTop, false});
+        win.items.push_back({uiText("启用观看模式（只看不控防误触）", tr("View-Only Lock Mode")),
+                             QString(), MenuItemType::Toggle,
+                             MenuAction::ToggleViewOnlyMode, 0, true, m_ViewOnlyMode, false});
+        win.items.push_back({uiText("全屏闲置自动贴边半隐悬浮球", tr("Auto-Tuck Capsule in Fullscreen")),
+                             QString(), MenuItemType::Toggle,
+                             MenuAction::ToggleFullscreenAutoTuck, 0, true, m_FullscreenAutoTuck, true});
+        win.items.push_back({uiText("窗口不透明度：100%", tr("Opacity: 100%")),
+                             m_WindowOpacityPercent == 100 ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowOpacity100, 0, true, false, false});
+        win.items.push_back({uiText("窗口不透明度：85%", tr("Opacity: 85%")),
+                             m_WindowOpacityPercent == 85 ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowOpacity85, 0, true, false, false});
+        win.items.push_back({uiText("窗口不透明度：70%", tr("Opacity: 70%")),
+                             m_WindowOpacityPercent == 70 ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowOpacity70, 0, true, false, false});
+        win.items.push_back({uiText("窗口不透明度：55%", tr("Opacity: 55%")),
+                             m_WindowOpacityPercent == 55 ? checkMark : QString(),
+                             MenuItemType::Action, MenuAction::SetWindowOpacity55, 0, true, false, false});
+        m_MenuLevels.push_back(std::move(win));
+    }
+
+    // === Level 9: 远端系统指令与多屏切换（UU远程风格效率工具箱） ===
+    {
+        MenuLevel remoteTools;
+        remoteTools.title = uiText("远端指令与多屏切换", tr("Remote Keys & Screens"));
+        remoteTools.items.push_back({uiText("循环切换下一块远端显示器", tr("Cycle Next Remote Display")),
+                                     QStringLiteral("Ctrl+Opt+D"), MenuItemType::Action,
+                                     MenuAction::SwitchRemoteScreenNext, 0, true, false, false});
+        remoteTools.items.push_back({uiText("切换至显示器 1（主屏）", tr("Switch to Display 1")),
+                                     QStringLiteral("Ctrl+Alt+Shift+F1"), MenuItemType::Action,
+                                     MenuAction::SwitchRemoteScreen1, 0, true, false, false});
+        remoteTools.items.push_back({uiText("切换至显示器 2（副屏）", tr("Switch to Display 2")),
+                                     QStringLiteral("Ctrl+Alt+Shift+F2"), MenuItemType::Action,
+                                     MenuAction::SwitchRemoteScreen2, 0, true, false, false});
+        remoteTools.items.push_back({uiText("切换至显示器 3", tr("Switch to Display 3")),
+                                     QStringLiteral("Ctrl+Alt+Shift+F3"), MenuItemType::Action,
+                                     MenuAction::SwitchRemoteScreen3, 0, true, false, true});
+
+        remoteTools.items.push_back({uiText("打开任务管理器", tr("Open Task Manager")),
+                                     QStringLiteral("Ctrl+Shift+Esc"), MenuItemType::Action,
+                                     MenuAction::SendTaskManager, 0, true, false, false});
+        remoteTools.items.push_back({uiText("显示 / 恢复远端桌面", tr("Show / Restore Desktop")),
+                                     QStringLiteral("Win+D"), MenuItemType::Action,
+                                     MenuAction::SendShowDesktop, 0, true, false, false});
+        remoteTools.items.push_back({uiText("打开文件资源管理器", tr("Open File Explorer")),
+                                     QStringLiteral("Win+E"), MenuItemType::Action,
+                                     MenuAction::SendFileExplorer, 0, true, false, false});
+        remoteTools.items.push_back({uiText("切换远端活动窗口", tr("Switch Remote Window")),
+                                     QStringLiteral("Alt+Tab"), MenuItemType::Action,
+                                     MenuAction::SendAltTab, 0, true, false, false});
+        remoteTools.items.push_back({uiText("远端区域截图工具", tr("Remote Snipping Tool")),
+                                     QStringLiteral("Win+Shift+S"), MenuItemType::Action,
+                                     MenuAction::SendWinShiftS, 0, true, false, true});
+        remoteTools.items.push_back({uiText("发送安全界面组合键", tr("Send Ctrl+Alt+Del")),
+                                     QStringLiteral("Ctrl+Alt+Del"), MenuItemType::Action,
+                                     MenuAction::SendCtrlAltDel, 0, true, false, false});
+        remoteTools.items.push_back({uiText("锁定远端电脑防窥", tr("Lock Remote PC")),
+                                     QStringLiteral("Win+L"), MenuItemType::Action,
+                                     MenuAction::SendLockWorkstation, 0, true, false, false});
+        remoteTools.items.push_back({uiText("关闭远端当前窗口", tr("Close Remote Window")),
+                                     QStringLiteral("Alt+F4"), MenuItemType::Action,
+                                     MenuAction::SendAltF4, 0, true, false, false});
+        m_MenuLevels.push_back(std::move(remoteTools));
+    }
+
     if (m_CurrentLevel >= static_cast<int>(m_MenuLevels.size())) {
         m_CurrentLevel = 0;
     }
 
-    // Rebuilds (gamepad set / USB refresh) wipe derived details; re-stamp
-    // the bitrate state so the scrubber row and preset checkmarks survive.
     refreshBitrateDetails();
+}
+
+void OverlayMenuPanel::updateStreamingParamsState(bool isFullscreen,
+                                                  int streamWidth,
+                                                  int streamHeight,
+                                                  int streamFps,
+                                                  bool hdrEnabled,
+                                                  bool yuv444Enabled,
+                                                  bool vsyncEnabled,
+                                                  bool framePacingEnabled,
+                                                  bool statsOverlayEnabled,
+                                                  bool clientAudioEnabled,
+                                                  bool alwaysOnTop,
+                                                  int windowScalePercent,
+                                                  int windowOpacityPercent,
+                                                  bool viewOnlyMode,
+                                                  bool macCmdShortcuts,
+                                                  bool fullscreenAutoTuck,
+                                                  int liveRttMs,
+                                                  int liveFps)
+{
+    m_IsFullscreen = isFullscreen;
+    m_StreamWidth = streamWidth;
+    m_StreamHeight = streamHeight;
+    m_StreamFps = streamFps;
+    m_HdrEnabled = hdrEnabled;
+    m_Yuv444Enabled = yuv444Enabled;
+    m_VsyncEnabled = vsyncEnabled;
+    m_FramePacingEnabled = framePacingEnabled;
+    m_StatsOverlayEnabled = statsOverlayEnabled;
+    m_ClientAudioEnabled = clientAudioEnabled;
+    m_AlwaysOnTop = alwaysOnTop;
+    m_WindowScalePercent = windowScalePercent;
+    m_WindowOpacityPercent = windowOpacityPercent;
+    m_ViewOnlyMode = viewOnlyMode;
+    m_MacCmdShortcuts = macCmdShortcuts;
+    m_FullscreenAutoTuck = fullscreenAutoTuck;
+    m_LiveRttMs = liveRttMs;
+    m_LiveFps = liveFps;
+
+    buildMenuLevels();
+    if (m_Visible) {
+        repositionWindow();
+        forceRepaint();
+    }
 }
 
 void OverlayMenuPanel::updateMouseState(bool absolute, bool localCursor, bool sunshineHost,
@@ -497,11 +907,12 @@ void OverlayMenuPanel::refreshBitrateDetails()
 {
     if (m_MenuLevels.empty()) return;
 
-    // Current bitrate as detail text on the Bitrate category (level 0)
-    for (auto& item : m_MenuLevels[0].items) {
-        if (item.type == MenuItemType::SubMenu && item.targetLevel == 2) {
-            item.detail = formatBitrateKbps(m_BitrateKbps);
-            break;
+    // Current bitrate as detail text on the Bitrate category (level 0 or level 1)
+    for (int lvl = 0; lvl <= 1 && lvl < (int)m_MenuLevels.size(); ++lvl) {
+        for (auto& item : m_MenuLevels[lvl].items) {
+            if (item.type == MenuItemType::SubMenu && item.targetLevel == 2) {
+                item.detail = formatBitrateKbps(m_BitrateKbps);
+            }
         }
     }
 
@@ -599,7 +1010,7 @@ OverlayMenuPanel::SliderZone OverlayMenuPanel::sliderZoneAt(const QPoint& window
 
     // Row rects live in content coordinates; callers hand us window coords.
     const QPoint contentPos = windowPos - QPoint(m_ShadowMargin, m_ShadowMargin);
-    const int itemY = m_TitleHeight + m_Padding + rowIdx * m_ItemHeight;
+    const int itemY = itemsTopOffset() + rowIdx * m_ItemHeight;
     const SliderRowRects r = sliderRowRects(width() - 2 * m_ShadowMargin, itemY);
 
     // Buttons win over the track so their hit area feels solid.
@@ -658,10 +1069,12 @@ void OverlayMenuPanel::updateMenuPositionState(MenuAction activePlacementAction)
         }
     }
 
-    for (auto& item : m_MenuLevels[0].items) {
-        if (item.type == MenuItemType::SubMenu && item.targetLevel == 3) {
-            item.detail = activeLabel;
-            break;
+    if (m_MenuLevels.size() > 1) {
+        for (auto& item : m_MenuLevels[1].items) {
+            if (item.type == MenuItemType::SubMenu && item.targetLevel == 3) {
+                item.detail = activeLabel;
+                break;
+            }
         }
     }
     forceRepaint();
@@ -729,6 +1142,33 @@ void OverlayMenuPanel::dispatchActionItem(const MenuItem& item)
             m_RemoteUsbReleaseCallback();
         }
         return;
+    }
+    if (item.action == MenuAction::SetResolutionPreset) {
+        const QStringList parts = payload.split(QLatin1Char('x'));
+        if (parts.size() == 2) {
+            const int w = parts[0].toInt();
+            const int h = parts[1].toInt();
+            if (w > 0 && h > 0) {
+                m_StreamWidth = w;
+                m_StreamHeight = h;
+                closeMenu();
+                if (m_StreamConfigChangeCallback) {
+                    m_StreamConfigChangeCallback(w, h, m_StreamFps, 0);
+                }
+                return;
+            }
+        }
+    }
+    if (item.action == MenuAction::SetFpsPreset) {
+        const int fps = payload.toInt();
+        if (fps > 0) {
+            m_StreamFps = fps;
+            closeMenu();
+            if (m_StreamConfigChangeCallback) {
+                m_StreamConfigChangeCallback(m_StreamWidth, m_StreamHeight, fps, 0);
+            }
+            return;
+        }
     }
     closeMenu();
     if (m_ActionCallback) {
@@ -884,8 +1324,7 @@ void OverlayMenuPanel::repositionWindow()
     int qpH = m_ParentH;
 
     int itemCount  = (int)m_MenuLevels[m_CurrentLevel].items.size();
-    int titleH     = m_TitleHeight;
-    int menuHeight = titleH + itemCount * m_ItemHeight + m_Padding * 2;
+    int menuHeight = itemsTopOffset() + itemCount * m_ItemHeight + m_Padding;
     if (m_HasGamepads) {
         menuHeight += kGamepadHintBarHeight;
     }
@@ -896,7 +1335,7 @@ void OverlayMenuPanel::repositionWindow()
 
     switch (m_AnchorMode) {
     case AnchorMode::LeftEdge:
-        cx = qpX;
+        cx = qpX + 8;
         if (m_TriggerPosition.has_value()) {
             cy = triggerPosition.y() - m_TitleHeight - m_Padding - m_ItemHeight / 2;
         }
@@ -912,19 +1351,19 @@ void OverlayMenuPanel::repositionWindow()
         else {
             cx = qpX + (qpW - m_MenuWidth) / 2;
         }
-        cy = qpY;
+        cy = qpY + 8;
         break;
 
     case AnchorMode::AtCursor: {
-        // Position menu so cursor is near top-left corner
-        cx = triggerPosition.x();
-        cy = triggerPosition.y();
+        // Center horizontally beneath/around the floating capsule so cursor lands naturally inside
+        cx = triggerPosition.x() - m_MenuWidth / 2;
+        cy = qMax(qpY + 8, triggerPosition.y() - 10);
         break;
     }
 
     case AnchorMode::RightEdge:
     default:
-        cx = qpX + qpW - m_MenuWidth;
+        cx = qpX + qpW - m_MenuWidth - 8;
         if (m_TriggerPosition.has_value()) {
             cy = triggerPosition.y() - m_TitleHeight - m_Padding - m_ItemHeight / 2;
         }
@@ -1077,7 +1516,22 @@ int OverlayMenuPanel::itemAtPos(const QPoint& pos) const
         }
         return -1;
     }
-    int localY = ly - titleH - m_Padding;
+
+    if (m_CurrentLevel == 0) {
+        const QPoint contentPt(lx, ly);
+        for (int t = 0; t < 5; ++t) {
+            if (quickTileRect(t, m_MenuWidth).contains(contentPt)) {
+                return -10 - t; // -10 .. -14
+            }
+        }
+        for (int c = 0; c < 5; ++c) {
+            if (qualityChipRect(c, m_MenuWidth).contains(contentPt)) {
+                return -20 - c; // -20 .. -24
+            }
+        }
+    }
+
+    int localY = ly - itemsTopOffset();
     if (localY < 0) return -1;
     int idx = localY / m_ItemHeight;
     const auto& items = m_MenuLevels[m_CurrentLevel].items;
@@ -1091,8 +1545,8 @@ int OverlayMenuPanel::itemAtPos(const QPoint& pos) const
 
 void OverlayMenuPanel::paintOverlay(QPainter& p)
 {
-    p.setRenderHint(QPainter::Antialiasing, false);
-    p.setRenderHint(QPainter::TextAntialiasing);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
 
     int w = width();
     int h = height();
@@ -1105,16 +1559,30 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
     p.fillRect(0, 0, w, h, Qt::transparent);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
 
-    // The same 6px, zero-blur offset shadow used by Panel.qml.
-    p.fillRect(QRect(sm + 6, sm + 6, cw, ch), QColor(0, 0, 0, 140));
+    // Multi-layer soft rounded shadow + UU-style dark frosted surface
+    {
+        QPainterPath shadowOuter;
+        shadowOuter.addRoundedRect(QRectF(sm - 2, sm + 3, cw + 4, ch + 4), 14.0, 14.0);
+        p.fillPath(shadowOuter, QColor(0, 0, 0, 75));
+
+        QPainterPath shadowInner;
+        shadowInner.addRoundedRect(QRectF(sm, sm + 2, cw, ch + 1), 12.0, 12.0);
+        p.fillPath(shadowInner, QColor(0, 0, 0, 120));
+    }
+
     p.save();
     p.translate(sm, sm);
-    p.fillRect(QRect(0, 0, cw, ch), MenuSurface);
-    p.setPen(QPen(MenuLine, 1));
-    p.drawRect(QRect(0, 0, cw - 1, ch - 1));
-    p.setClipRect(QRect(1, 1, cw - 2, ch - 2));
-    p.fillRect(QRect(1, 1, 4, m_TitleHeight - 1), MenuAccent);
-    p.fillRect(QRect(1, m_TitleHeight - 1, cw - 2, 1), MenuLine);
+
+    QPainterPath cardPath;
+    cardPath.addRoundedRect(QRectF(0.5, 0.5, cw - 1.0, ch - 1.0), 12.0, 12.0);
+    p.fillPath(cardPath, MenuSurface);
+    p.setPen(QPen(MenuLine, 1.0));
+    p.drawPath(cardPath);
+    p.setClipPath(cardPath);
+
+    // Header separator line
+    p.setPen(QPen(MenuLine, 1.0));
+    p.drawLine(0, m_TitleHeight - 1, cw, m_TitleHeight - 1);
 
     const auto drawIcon = [&](const QString &name, const QRect &rect, qreal opacity = 1.0) {
         const auto icon = m_MenuIcons.constFind(name);
@@ -1127,30 +1595,69 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
 
     // --- Title bar: back navigation on sub-levels and close on every level ---
     const auto& level = m_MenuLevels[m_CurrentLevel];
-    int textPad = 16;
+    int textPad = 14;
     int titleH = m_TitleHeight;
     const bool backHovered = m_CurrentLevel > 0 && m_HoveredIndex == -2;
     const bool closeHovered = m_HoveredIndex == -3;
 
     if (backHovered) {
-        p.fillRect(QRect(6, 1, cw - m_TitleHeight - 6, m_TitleHeight - 2), MenuHover);
+        QPainterPath bp;
+        bp.addRoundedRect(QRectF(6, 4, cw - m_TitleHeight - 10, m_TitleHeight - 8), 6.0, 6.0);
+        p.fillPath(bp, MenuHover);
     }
 
     const QRect closeRect(cw - m_TitleHeight, 0, m_TitleHeight, m_TitleHeight);
     if (closeHovered) {
-        p.fillRect(closeRect, MenuDanger);
+        QPainterPath cp;
+        cp.addRoundedRect(closeRect.adjusted(4, 4, -4, -4), 6.0, 6.0);
+        p.fillPath(cp, MenuDanger);
     }
 
-    p.setFont(m_TitleFont);
-    p.setPen(backHovered ? MenuAccent : MenuDim);
-    const int backWidth = m_CurrentLevel > 0 ? 28 : 0;
-    if (backWidth) {
-        drawIcon(QStringLiteral("tb-back"), QRect(textPad, (titleH - 20) / 2, 20, 20));
+    if (m_CurrentLevel == 0) {
+        // UU-style glowing status dot in header
+        QColor sigColor = MenuAccent;
+        if (m_LiveRttMs > 60) sigColor = MenuDanger;
+        else if (m_LiveRttMs >= 25) sigColor = QColor("#FBBF24");
+
+        p.setPen(Qt::NoPen);
+        p.setBrush(sigColor);
+        p.drawEllipse(QPointF(textPad + 4, titleH / 2.0), 4.0, 4.0);
+        p.setBrush(Qt::NoBrush);
+
+        // Live telemetry pill in header right side
+        if (m_LiveRttMs > 0 || m_LiveFps > 0) {
+            const QString badgeText = QStringLiteral("%1ms · %2 FPS")
+                    .arg(qMax(1, m_LiveRttMs))
+                    .arg(m_LiveFps > 0 ? m_LiveFps : m_StreamFps);
+            QFont badgeFont = m_DetailFont;
+            badgeFont.setPixelSize(11);
+            badgeFont.setWeight(QFont::DemiBold);
+            p.setFont(badgeFont);
+            const int bw = QFontMetrics(badgeFont).horizontalAdvance(badgeText) + 16;
+            const QRectF badgeRect(cw - m_TitleHeight - bw - 4, (titleH - 20) / 2.0, bw, 20);
+            QPainterPath bp;
+            bp.addRoundedRect(badgeRect, 10.0, 10.0);
+            p.fillPath(bp, QColor(sigColor.red(), sigColor.green(), sigColor.blue(), 32));
+            p.setPen(QPen(QColor(sigColor.red(), sigColor.green(), sigColor.blue(), 110), 1.0));
+            p.drawPath(bp);
+            p.setPen(sigColor);
+            p.drawText(badgeRect, Qt::AlignCenter, badgeText);
+        }
+    }
+
+    QFont headerFont = m_LabelFont;
+    headerFont.setPointSize(10);
+    headerFont.setWeight(QFont::DemiBold);
+    p.setFont(headerFont);
+    p.setPen(backHovered ? MenuAccent : MenuText);
+    const int backWidth = m_CurrentLevel > 0 ? 24 : 14;
+    if (m_CurrentLevel > 0) {
+        drawIcon(QStringLiteral("tb-back"), QRect(textPad - 2, (titleH - 18) / 2, 18, 18));
     }
     QRect titleRect(textPad + backWidth, 0, cw - textPad - backWidth - m_TitleHeight, titleH);
-    p.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, level.title.toUpper());
+    p.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, level.title);
     drawIcon(QStringLiteral("menu-close"),
-             QRect(closeRect.center().x() - 9, closeRect.center().y() - 9, 18, 18));
+             QRect(closeRect.center().x() - 8, closeRect.center().y() - 8, 16, 16));
 
     // Apply content offset for level navigation animation
     if (m_ContentSlideAnim->state() != QAbstractAnimation::Running) {
@@ -1161,24 +1668,205 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
         p.translate(m_ContentOffset, 0);
     }
 
+    // --- Level 0: UU远程风格顶部核心四宫格快捷栏 + 画质档位一键胶囊条 ---
+    if (m_CurrentLevel == 0) {
+        struct QuickTileVisual {
+            QString iconName;
+            QString glyphFallback;
+            QString title;
+            bool active;
+            bool primaryAccent;
+            bool dangerHover;
+        };
+        const QuickTileVisual tiles[5] = {
+            {
+                m_IsFullscreen ? QString() : QStringLiteral("cat-display"),
+                m_IsFullscreen ? QString::fromUtf8("↙") : QString::fromUtf8("⛶"),
+                m_IsFullscreen ? uiText("退回窗口", tr("Windowed")) : uiText("进入全屏", tr("Fullscreen")),
+                m_IsFullscreen,
+                m_IsFullscreen,
+                false
+            },
+            {
+                QStringLiteral("menu-position"),
+                QString(),
+                uiText("小窗置顶", tr("Pin Top")),
+                m_AlwaysOnTop,
+                false,
+                false
+            },
+            {
+                QString(),
+                QStringLiteral("EYE"),
+                uiText("只看防触", tr("View Lock")),
+                m_ViewOnlyMode,
+                false,
+                false
+            },
+            {
+                QStringLiteral("cat-input"),
+                QString(),
+                !m_AbsoluteMouse ? uiText("释放鼠标", tr("Free")) : uiText("游戏鼠标", tr("Game")),
+                !m_AbsoluteMouse,
+                false,
+                false
+            },
+            {
+                QString(),
+                QStringLiteral("CAM"),
+                uiText("画面截图", tr("Capture")),
+                false,
+                false,
+                false
+            }
+        };
+
+        QFont glyphFont = m_LabelFont;
+        glyphFont.setPixelSize(15);
+        glyphFont.setWeight(QFont::Bold);
+
+        QFont tileLabelFont = m_LabelFont;
+        tileLabelFont.setPixelSize(11);
+        tileLabelFont.setWeight(QFont::DemiBold);
+
+        for (int t = 0; t < 5; ++t) {
+            const QRect trRect = quickTileRect(t, cw);
+            const bool hovered = (m_HoveredIndex == -10 - t);
+            QPainterPath tp;
+            tp.addRoundedRect(QRectF(trRect), 8.0, 8.0);
+
+            QColor bg = MenuCardBg;
+            QColor border = MenuLine;
+            QColor fg = MenuText;
+
+            if (tiles[t].primaryAccent) {
+                bg = hovered ? QColor(45, 212, 191, 76) : QColor(45, 212, 191, 44);
+                border = MenuAccent;
+                fg = QColor("#99F6E4");
+            } else if (tiles[t].active) {
+                bg = hovered ? QColor(45, 212, 191, 56) : MenuAccentSoft;
+                border = MenuAccent;
+                fg = MenuAccent;
+            } else if (hovered && tiles[t].dangerHover) {
+                bg = QColor(251, 113, 133, 45);
+                border = MenuDanger;
+                fg = QColor("#FDA4AF");
+            } else if (hovered) {
+                bg = MenuHover;
+                border = QColor("#475569");
+            }
+
+            p.fillPath(tp, bg);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(border, tiles[t].primaryAccent ? 1.4 : 1.0));
+            p.drawPath(tp);
+
+            if (!tiles[t].iconName.isEmpty()) {
+                drawIcon(tiles[t].iconName,
+                         QRect(trRect.center().x() - 9, trRect.y() + 6, 18, 18),
+                         (tiles[t].primaryAccent || tiles[t].active || hovered) ? 1.0 : 0.85);
+            } else if (tiles[t].glyphFallback == QStringLiteral("EYE")) {
+                const qreal cx = trRect.center().x() + 0.5;
+                const qreal cy = trRect.y() + 15.0;
+                const QColor ic = (tiles[t].active || hovered) ? fg : MenuText;
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(ic, 1.5));
+                QPainterPath eye;
+                eye.moveTo(cx - 7.5, cy);
+                eye.quadTo(cx, cy - 5.8, cx + 7.5, cy);
+                eye.quadTo(cx, cy + 5.8, cx - 7.5, cy);
+                p.drawPath(eye);
+                p.setPen(Qt::NoPen);
+                p.setBrush(ic);
+                p.drawEllipse(QPointF(cx, cy), 2.3, 2.3);
+                p.setBrush(Qt::NoBrush);
+            } else if (tiles[t].glyphFallback == QStringLiteral("CAM")) {
+                const qreal cx = trRect.center().x() + 0.5;
+                const qreal cy = trRect.y() + 15.5;
+                const QColor ic = hovered ? MenuAccent : MenuText;
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(ic, 1.4));
+                QPainterPath cam;
+                cam.addRoundedRect(QRectF(cx - 7.5, cy - 5.0, 15.0, 10.5), 2.2, 2.2);
+                p.drawPath(cam);
+                p.drawLine(QPointF(cx - 3.0, cy - 6.8), QPointF(cx + 3.0, cy - 6.8));
+                p.drawEllipse(QPointF(cx, cy + 0.3), 2.8, 2.8);
+            } else {
+                p.setFont(glyphFont);
+                p.setPen(fg);
+                p.drawText(QRect(trRect.x(), trRect.y() + 4, trRect.width(), 22),
+                           Qt::AlignCenter, tiles[t].glyphFallback);
+            }
+
+            p.setFont(tileLabelFont);
+            p.setPen(tiles[t].primaryAccent || tiles[t].active ? fg : (hovered ? MenuText : MenuDim));
+            p.drawText(QRect(trRect.x(), trRect.y() + 27, trRect.width(), 22),
+                       Qt::AlignCenter, tiles[t].title);
+        }
+
+        // 画质档位一键胶囊条（省流 / 高清 / 超清 / 蓝光 / 原画）
+        const int activeChip = activeQualityChipIndex();
+        QFont chipFont = m_LabelFont;
+        chipFont.setPixelSize(11);
+        chipFont.setWeight(QFont::DemiBold);
+        p.setFont(chipFont);
+
+        for (int c = 0; c < 5; ++c) {
+            const QRect cr = qualityChipRect(c, cw);
+            const bool hovered = (m_HoveredIndex == -20 - c);
+            const bool active = (c == activeChip);
+            QPainterPath cp;
+            cp.addRoundedRect(QRectF(cr), cr.height() / 2.0, cr.height() / 2.0);
+
+            if (active) {
+                p.fillPath(cp, MenuAccent);
+                p.setPen(QColor("#0F172A"));
+            } else {
+                p.fillPath(cp, hovered ? MenuHover : MenuCardBg);
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(hovered ? MenuAccent : MenuLine, 1.0));
+                p.drawPath(cp);
+                p.setPen(hovered ? MenuText : MenuDim);
+            }
+            const QString chipText = isChineseLocale()
+                    ? QString::fromUtf8(kQualityChips[c].zhName)
+                    : QString::fromUtf8(kQualityChips[c].enName);
+            p.drawText(cr, Qt::AlignCenter, chipText);
+        }
+
+        // Subtle divider below QualityBar
+        p.setPen(QPen(MenuLine, 1.0));
+        const int barBottomY = m_TitleHeight + kQuickBarHeight + kQualityBarHeight;
+        p.drawLine(12, barBottomY, cw - 12, barBottomY);
+    }
+
     const auto& items = level.items;
-    int contentTop = titleH + m_Padding;
+    int contentTop = itemsTopOffset();
 
     auto iconForItem = [](const MenuItem& item) -> QString {
+        if (item.type == MenuItemType::Slider) {
+            return QStringLiteral("menu-bitrate");
+        }
         if (item.type == MenuItemType::SubMenu) {
             switch (item.targetLevel) {
             case 1: return QStringLiteral("tb-settings");
             case 2: return QStringLiteral("menu-bitrate");
             case 3: return QStringLiteral("menu-position");
-            case 4:
-                return QStringLiteral("cat-input");
-            case 5:
-                return QStringLiteral("cat-peripherals");
+            case 4: return QStringLiteral("cat-input");
+            case 5: return QStringLiteral("cat-peripherals");
+            case 6: return QStringLiteral("cat-display");
+            case 7: return QStringLiteral("cat-ui");
+            case 8: return QStringLiteral("menu-position");
+            case 9: return QStringLiteral("cat-host");
             }
         }
         switch (item.action) {
-        case MenuAction::ToggleFullScreen: return QStringLiteral("cat-display");
+        case MenuAction::ToggleFullScreen:
+        case MenuAction::ExitFullScreenToWindowed: return QStringLiteral("cat-display");
+        case MenuAction::ToggleMacCmdShortcuts: return QStringLiteral("cat-input");
+        case MenuAction::CaptureStreamScreenshot: return QStringLiteral("cat-ui");
         case MenuAction::ShowHostFiles: return QStringLiteral("menu-files");
+        case MenuAction::ToggleClientAudio: return QStringLiteral("cat-audio");
         case MenuAction::ToggleMicrophone: return QStringLiteral("menu-microphone");
         case MenuAction::ToggleGamepadMouse: return QStringLiteral("cat-gamepad");
         case MenuAction::Quit:
@@ -1199,13 +1887,14 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
         int itemY = contentTop + i * m_ItemHeight;
         const auto& item = items[i];
 
-        // Square focus/hover outline and the shared 4px accent marker.
+        // Rounded hover card
         if (i == m_HoveredIndex && item.enabled) {
-            const QRect row(4, itemY + 1, cw - 8, m_ItemHeight - 2);
-            p.fillRect(row, MenuHover);
-            p.setPen(QPen(MenuAccent, 1));
-            p.drawRect(row.adjusted(0, 0, -1, -1));
-            p.fillRect(QRect(4, itemY + 1, 4, m_ItemHeight - 2), MenuAccent);
+            QPainterPath rowPath;
+            rowPath.addRoundedRect(QRectF(6, itemY + 2, cw - 12, m_ItemHeight - 4), 7.0, 7.0);
+            p.fillPath(rowPath, MenuHover);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(QColor(45, 212, 191, 130), 1.0));
+            p.drawPath(rowPath);
         }
         const bool activationPrompt =
             m_RemoteUsbNeedsActivation &&
@@ -1213,12 +1902,12 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
              (m_CurrentLevel == 5 && item.action == MenuAction::SelectRemoteUsbDevice &&
               item.enabled));
         if (activationPrompt) {
-            p.fillRect(QRect(4, itemY + 4, 4, m_ItemHeight - 8), MenuAccent);
+            p.fillRect(QRect(6, itemY + 6, 3, m_ItemHeight - 12), MenuAccent);
         }
 
-        if (hasIcons) {
+        if (hasIcons && item.type != MenuItemType::Slider) {
             drawIcon(iconForItem(item),
-                     QRect(textPad, itemY + (m_ItemHeight - 20) / 2, 20, 20),
+                     QRect(textPad, itemY + (m_ItemHeight - 18) / 2, 18, 18),
                      item.enabled ? (i == m_HoveredIndex ? 1.0 : 0.85) : 0.4);
         }
 
@@ -1229,16 +1918,15 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
             QRect lr(labelX, itemY, cw - labelX - 36, m_ItemHeight);
             p.drawText(lr, Qt::AlignLeft | Qt::AlignVCenter, item.label);
 
-            // Detail text (e.g., "20 Mbps")
             if (!item.detail.isEmpty()) {
                 p.setFont(m_DetailFont);
                 p.setPen(activationPrompt ? MenuAccent : MenuDim);
-                QRect dr(cw / 2, itemY, cw / 2 - textPad - 20, m_ItemHeight);
+                QRect dr(cw / 2 - 10, itemY, cw / 2 - textPad - 10, m_ItemHeight);
                 p.drawText(dr, Qt::AlignRight | Qt::AlignVCenter, item.detail);
             }
 
             drawIcon(QStringLiteral("menu-next"),
-                     QRect(cw - textPad - 16, itemY + (m_ItemHeight - 16) / 2, 16, 16), 0.85);
+                     QRect(cw - textPad - 15, itemY + (m_ItemHeight - 15) / 2, 15, 15), 0.85);
         }
         // --- Toggle item ---
         else if (item.type == MenuItemType::Toggle) {
@@ -1247,100 +1935,102 @@ void OverlayMenuPanel::paintOverlay(QPainter& p)
             QRect lr(labelX, itemY, cw - labelX - 52, m_ItemHeight);
             p.drawText(lr, Qt::AlignLeft | Qt::AlignVCenter, item.label);
 
-            // Square track and square thumb, matching HardSwitch.qml.
-            const int trackW = 40, trackH = 20;
+            // Smooth pill switch matching UU远程
+            const int trackW = 38, trackH = 20;
             const int trackX = cw - textPad - trackW;
             const int trackY = itemY + (m_ItemHeight - trackH) / 2;
-            const QRect track(trackX, trackY, trackW, trackH);
-            p.fillRect(track, item.toggleState ? MenuAccent : MenuHover);
-            p.setPen(QPen(item.toggleState ? MenuAccent : MenuLine, 1));
-            p.drawRect(track.adjusted(0, 0, -1, -1));
-            p.fillRect(QRect(trackX + (item.toggleState ? trackW - 16 : 4),
-                             trackY + 4, 12, 12), item.toggleState ? MenuSurface : MenuDim);
+            QPainterPath switchTrack;
+            switchTrack.addRoundedRect(QRectF(trackX, trackY, trackW, trackH), 10.0, 10.0);
+            p.fillPath(switchTrack, item.toggleState ? MenuAccent : MenuCardBg);
+            if (!item.toggleState) {
+                p.setPen(QPen(MenuLine, 1.0));
+                p.drawPath(switchTrack);
+            }
+            p.setPen(Qt::NoPen);
+            p.setBrush(item.toggleState ? QColor("#0F172A") : MenuDim);
+            const qreal knobX = item.toggleState ? (trackX + trackW - 10.0) : (trackX + 10.0);
+            p.drawEllipse(QPointF(knobX, trackY + trackH / 2.0), 7.0, 7.0);
+            p.setBrush(Qt::NoBrush);
         }
         // --- Slider item (bitrate scrubber) ---
         else if (item.type == MenuItemType::Slider) {
             const SliderRowRects r = sliderRowRects(cw, itemY);
             const bool sliderFocused = i == m_HoveredIndex && item.enabled;
 
-            // Current value in the shared brand accent.
             p.setFont(m_LabelFont);
             p.setPen(sliderFocused ? MenuAccent : MenuText);
             p.drawText(r.value, Qt::AlignLeft | Qt::AlignVCenter,
                        formatBitrateKbps(m_BitrateKbps));
 
-            // Log-scale track: hover base, accent fill up to the square thumb.
-            p.fillRect(r.track, MenuHover);
-            p.setPen(QPen(MenuLine, 1));
-            p.drawRect(r.track);
+            QPainterPath trackBg;
+            trackBg.addRoundedRect(QRectF(r.track), 3.0, 3.0);
+            p.fillPath(trackBg, MenuCardBg);
             const double frac = bitrateFraction();
             const int fillW = qRound(r.track.width() * frac);
             if (fillW > 0) {
-                p.fillRect(QRect(r.track.x(), r.track.y(), fillW, r.track.height()),
-                           MenuAccent);
+                QPainterPath fillPath;
+                fillPath.addRoundedRect(QRectF(r.track.x(), r.track.y(), fillW, r.track.height()), 3.0, 3.0);
+                p.fillPath(fillPath, MenuAccent);
             }
-            const int thumbW = 10, thumbH = 16;
-            const int thumbX = qBound(r.track.x() - thumbW / 2,
-                                      r.track.x() + fillW - thumbW / 2,
-                                      r.track.x() + r.track.width() - thumbW / 2);
-            const QRect thumb(thumbX, itemY + (m_ItemHeight - thumbH) / 2, thumbW, thumbH);
-            p.fillRect(thumb, m_SliderDragging ? MenuAccent : MenuText);
-            p.setPen(QPen(MenuLine, 1));
-            p.drawRect(thumb);
+            const qreal knobCx = qBound<qreal>(r.track.x(), r.track.x() + fillW, r.track.right());
+            p.setPen(QPen(QColor("#0F172A"), 1.5));
+            p.setBrush(m_SliderDragging ? MenuAccent : MenuText);
+            p.drawEllipse(QPointF(knobCx, itemY + m_ItemHeight / 2.0), 6.5, 6.5);
+            p.setBrush(Qt::NoBrush);
 
-            // −/+ steppers with hover/pressed feedback
             const QRect zones[] = { r.minus, r.plus };
             const SliderZone zoneIds[] = { SliderZone::Minus, SliderZone::Plus };
             const QString glyphs[] = { QStringLiteral("-"), QStringLiteral("+") };
             for (int z = 0; z < 2; z++) {
                 const bool hot = sliderFocused && m_SliderHotZone == zoneIds[z];
                 const bool pressed = m_SliderPressedZone == zoneIds[z];
-                if (hot || pressed) {
-                    p.fillRect(zones[z], pressed ? MenuAccent : MenuHover);
-                }
-                p.setPen(QPen(pressed ? MenuAccent : MenuLine, 1));
-                p.drawRect(zones[z]);
+                QPainterPath zp;
+                zp.addRoundedRect(QRectF(zones[z]), 5.0, 5.0);
+                p.fillPath(zp, pressed ? MenuAccent : (hot ? MenuHover : MenuCardBg));
+                p.setPen(QPen(pressed ? MenuAccent : MenuLine, 1.0));
+                p.drawPath(zp);
                 p.setFont(m_LabelFont);
-                p.setPen(hot || pressed ? MenuText : MenuDim);
+                p.setPen(pressed ? QColor("#0F172A") : (hot ? MenuText : MenuDim));
                 p.drawText(zones[z], Qt::AlignCenter, glyphs[z]);
             }
         }
         // --- Action item ---
         else if (item.type == MenuItemType::Action) {
+            const bool isDisconnectRow = (item.action == MenuAction::Quit ||
+                                          item.action == MenuAction::QuitAndExit);
             p.setFont(m_LabelFont);
-            p.setPen(item.enabled ? MenuText : MenuFaint);
+            const int labelAdv = QFontMetrics(m_LabelFont).horizontalAdvance(item.label);
+            const int detailAdv = item.detail.isEmpty()
+                    ? 0
+                    : QFontMetrics(m_DetailFont).horizontalAdvance(item.detail);
+            const int availRowW = cw - labelX - textPad;
+            const bool fitsSingleLine = item.detail.isEmpty() ||
+                                        (labelAdv + detailAdv + 16 <= availRowW);
 
-            bool hasLongDetail = !item.detail.isEmpty() && item.detail.length() > 3;
-            bool hasShortDetail = !item.detail.isEmpty() && item.detail.length() <= 3;
+            p.setPen(!item.enabled
+                     ? MenuFaint
+                     : (isDisconnectRow && i == m_HoveredIndex ? QColor("#FDA4AF") : MenuText));
 
-            if (hasLongDetail) {
-                int topH = qRound(m_ItemHeight * 0.58);
-                QRect lb(labelX, itemY, cw - labelX - textPad, topH);
+            if (!fitsSingleLine) {
+                int topH = qRound(m_ItemHeight * 0.56);
+                QRect lb(labelX, itemY + 1, availRowW, topH);
                 p.drawText(lb, Qt::AlignLeft | Qt::AlignBottom, item.label);
 
                 p.setFont(m_DetailFont);
-                p.setPen(activationPrompt ? MenuAccent : MenuDim);
-                QRect sr(labelX, itemY + topH, cw - labelX - textPad, m_ItemHeight - topH);
+                p.setPen(activationPrompt ? MenuAccent : (item.enabled ? MenuDim : MenuFaint));
+                QRect sr(labelX, itemY + topH, availRowW, m_ItemHeight - topH - 2);
                 p.drawText(sr, Qt::AlignLeft | Qt::AlignTop, item.detail);
             } else {
-                int detailWidth = 0;
-                if (hasShortDetail) {
-                    const QFontMetrics detailMetrics(m_DetailFont);
-                    detailWidth = qMax(20, detailMetrics.horizontalAdvance(item.detail) + 8);
-                }
-
-                const int detailGap = hasShortDetail ? 8 : 0;
                 QRect lr(labelX, itemY,
-                         cw - labelX - textPad - detailWidth - detailGap,
+                         availRowW - (detailAdv > 0 ? detailAdv + 10 : 0),
                          m_ItemHeight);
                 p.drawText(lr, Qt::AlignLeft | Qt::AlignVCenter, item.label);
 
-                if (hasShortDetail) {
-                    // Short status text or checkmark in the shared brand accent.
-                    p.setFont(m_DetailFont);
-                    p.setPen(MenuAccent);
-                    QRect cr(cw - textPad - detailWidth, itemY,
-                             detailWidth, m_ItemHeight);
+                if (!item.detail.isEmpty()) {
+                    const bool isCheck = (item.detail.length() <= 3);
+                    p.setFont(isCheck ? m_LabelFont : m_DetailFont);
+                    p.setPen(isCheck ? MenuAccent : (activationPrompt ? MenuAccent : (item.enabled ? MenuDim : MenuFaint)));
+                    QRect cr(cw - textPad - detailAdv - 6, itemY, detailAdv + 6, m_ItemHeight);
                     p.drawText(cr, Qt::AlignRight | Qt::AlignVCenter, item.detail);
                 }
             }
@@ -1402,7 +2092,7 @@ void OverlayMenuPanel::mouseMoveEvent(QMouseEvent* event)
         const auto& items = m_MenuLevels[m_CurrentLevel].items;
         for (int i = 0; i < (int)items.size(); i++) {
             if (items[i].type != MenuItemType::Slider) continue;
-            const int itemY = m_TitleHeight + m_Padding + i * m_ItemHeight;
+            const int itemY = itemsTopOffset() + i * m_ItemHeight;
             const SliderRowRects r = sliderRowRects(width() - 2 * m_ShadowMargin, itemY);
             const double frac = (pos.x() - m_ShadowMargin - r.track.x())
                                     / double(r.track.width());
@@ -1417,9 +2107,9 @@ void OverlayMenuPanel::mouseMoveEvent(QMouseEvent* event)
     if (newIdx != m_HoveredIndex || hotZone != m_SliderHotZone) {
         m_HoveredIndex = newIdx;
         m_SliderHotZone = hotZone;
-        setCursor((m_HoveredIndex >= 0 || m_HoveredIndex == -2 || m_HoveredIndex == -3)
-                          ? Qt::PointingHandCursor
-                          : Qt::ArrowCursor);
+        const bool clickable = (m_HoveredIndex >= 0 || m_HoveredIndex == -2 || m_HoveredIndex == -3 ||
+                                (m_HoveredIndex <= -10 && m_HoveredIndex >= -24));
+        setCursor(clickable ? Qt::PointingHandCursor : Qt::ArrowCursor);
         forceRepaint();
     }
 }
@@ -1444,6 +2134,16 @@ void OverlayMenuPanel::mousePressEvent(QMouseEvent* event)
     // Title bar click → navigate back
     if (idx == -2) {
         navigateToLevel(0);
+        return;
+    }
+
+    if (idx <= -10 && idx >= -14) {
+        triggerQuickTile(-10 - idx);
+        return;
+    }
+
+    if (idx <= -20 && idx >= -24) {
+        triggerQualityChip(-20 - idx);
         return;
     }
 
@@ -1483,7 +2183,7 @@ void OverlayMenuPanel::mousePressEvent(QMouseEvent* event)
             adjustBitrateStep(1, 1);
         }
         else if (zone == SliderZone::Track) {
-            const int itemY = m_TitleHeight + m_Padding + idx * m_ItemHeight;
+            const int itemY = itemsTopOffset() + idx * m_ItemHeight;
             const SliderRowRects r = sliderRowRects(width() - 2 * m_ShadowMargin, itemY);
             m_SliderDragging = true;
             setMouseGrabEnabled(true);

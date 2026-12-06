@@ -17,6 +17,7 @@
 #include <QSet>
 
 #include <atomic>
+#include <vector>
 #ifdef HAS_QT_SDL_WAYLAND_BRIDGE
 #include <optional>
 #endif
@@ -276,6 +277,12 @@ public:
     // modifier bitmask. Only the overlay invokes this synthetic chord.
     void requestHostCursorToggle();
 
+    // Inject a synthetic Windows key chord (e.g. Ctrl+Shift+Esc, Win+D, Ctrl+Alt+Shift+F1)
+    bool sendRemoteSystemKeyChord(const std::vector<short>& vkCodes);
+
+    void setMacCmdShortcuts(bool enabled);
+    bool macCmdShortcuts() const { return m_MacCmdShortcuts; }
+
     void showMouseModeNotification(bool includeMouseMode, int cursorResult);
 
     // The first relative capture may happen at startup or on a windowed click.
@@ -449,6 +456,10 @@ private:
     bool m_EnableDualSenseHaptics;
     bool m_SwapMouseButtons;
     bool m_SwapWinAltKeys;
+    bool m_MacCmdShortcuts;
+    bool m_SyntheticMacCtrlDown = false;
+    SDL_Scancode m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+    QSet<SDL_Scancode> m_MacCtrlTranslatedKeys;
     bool m_ReverseScrollDirection;
     bool m_SwapFaceButtons;
     StreamingPreferences::GamepadQuitCombo m_GamepadQuitCombo;

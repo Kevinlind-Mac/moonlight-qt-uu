@@ -28,7 +28,12 @@
 #include "SDL_compat.h"
 #include "utils.h"
 #include <QCoreApplication>
+#include <QClipboard>
+#include <QDateTime>
+#include <QDir>
+#include <QGuiApplication>
 #include <QHostInfo>
+#include <QStandardPaths>
 #include <QThread>
 
 #ifdef HAVE_FFMPEG
@@ -40,6 +45,7 @@
 
 #ifdef Q_OS_DARWIN
 #include "streaming/macnotchspace.h"
+#include "streaming/macstreamoverlays.h"
 #include "streaming/video/macqteventpumpinputguard.h"
 #endif
 
@@ -567,6 +573,9 @@ int readBoundedEnvInt(const char* name, int fallback, int minimum, int maximum)
 
 void Session::clStageStarting(int stage)
 {
+    if (s_ActiveSession->isReconnecting()) {
+        return;
+    }
     // We know this is called on the same thread as LiStartConnection()
     // which happens to be the main thread, so it's cool to interact
     // with the GUI in these callbacks.
@@ -2109,7 +2118,9 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     }
 
     if (StreamingPreferences::isAbsoluteMouseMode(m_Preferences->mouseMode) &&
-        !m_App.isAppCollectorGame) {
+        !m_App.isAppCollectorGame &&
+        m_Preferences->windowMode != StreamingPreferences::WM_WINDOWED &&
+        m_App.name.compare(QStringLiteral("Desktop"), Qt::CaseInsensitive) != 0) {
         emitLaunchWarning(tr("Absolute mouse mode may cause problems in games."));
     }
 
@@ -2709,7 +2720,11 @@ void Session::updateOptimalWindowDisplayMode()
 
 void Session::toggleFullscreen()
 {
-    bool fullScreen = !isStreamingWindowFullscreen();
+    if (isStreamingWindowFullscreen()) {
+        exitFullscreenToWindowed();
+        return;
+    }
+    bool fullScreen = true;
 
 #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
     // Destroy the video decoder before toggling full-screen because D3D9 can try
@@ -2757,10 +2772,402 @@ void Session::toggleFullscreen()
 #endif
 
     // Input handler might need to start/stop keyboard grab after changing modes
+    m_IsFullScreen = isStreamingWindowFullscreen();
+    refreshMacOverlayAttachment();
+    if (m_MenuButton) {
+        m_MenuButton->setFullscreenState(m_IsFullScreen);
+    }
+    syncQtOverlayWindowsWithSdlWindowState();
     m_InputHandler->updateKeyboardGrabState();
 
     // Input handler might need stop/stop mouse grab after changing modes
     m_InputHandler->updatePointerRegionLock();
+}
+
+void Session::refreshMacOverlayAttachment()
+{
+#ifdef Q_OS_DARWIN
+    if (m_MacNotchSpace && m_MacNotchSpace->isActive()) {
+        if (m_MacStreamOverlays) {
+            m_MacStreamOverlays->setStreamWindow(nullptr);
+        }
+        m_MacNotchSpace->setOverlayWindows(m_MenuButton, m_MenuPanel, m_Toast);
+        return;
+    }
+    if (m_MacStreamOverlays && m_Window) {
+        m_MacStreamOverlays->setOverlayWindows(m_MenuButton, m_MenuPanel, m_Toast);
+        m_MacStreamOverlays->attachToSdlWindow(m_Window);
+    }
+#endif
+}
+
+void Session::applyWindowScalePreset(int scalePercent)
+{
+    m_WindowScalePercent = qBound(35, scalePercent, 100);
+    if (m_Window == nullptr || isStreamingWindowFullscreen()) {
+        return;
+    }
+
+    int displayIndex = SDL_GetWindowDisplayIndex(m_Window);
+    if (displayIndex < 0) {
+        displayIndex = 0;
+    }
+
+    SDL_Rect usableBounds;
+    if (SDL_GetDisplayUsableBounds(displayIndex, &usableBounds) != 0 || usableBounds.w <= 0) {
+        if (SDL_GetDisplayBounds(displayIndex, &usableBounds) != 0) {
+            return;
+        }
+    }
+
+    int targetW = m_StreamConfig.width;
+    int targetH = m_StreamConfig.height;
+
+    if (m_WindowScalePercent == 100 &&
+        targetW <= static_cast<int>(usableBounds.w * 0.96f) &&
+        targetH <= static_cast<int>(usableBounds.h * 0.94f)) {
+        // True 1:1 logical size fits on desktop
+    } else {
+        const float ratio = m_WindowScalePercent / 100.0f;
+        SDL_Rect src = { 0, 0, m_StreamConfig.width, m_StreamConfig.height };
+        SDL_Rect dst = {
+            0, 0,
+            static_cast<int>(usableBounds.w * ratio) & ~0x1,
+            static_cast<int>(usableBounds.h * ratio) & ~0x1
+        };
+        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+        targetW = qMax(480, dst.w);
+        targetH = qMax(270, dst.h);
+    }
+
+    SDL_SetWindowBordered(m_Window, SDL_TRUE);
+    SDL_SetWindowResizable(m_Window, SDL_TRUE);
+    SDL_SetWindowSize(m_Window, targetW, targetH);
+    const int posX = usableBounds.x + (usableBounds.w - targetW) / 2;
+    const int posY = usableBounds.y + qMax(24, (usableBounds.h - targetH) / 2);
+    SDL_SetWindowPosition(m_Window, posX, posY);
+#ifdef Q_OS_DARWIN
+    MacStreamOverlays::setSdlWindowAlwaysOnTop(m_Window, m_WindowAlwaysOnTop);
+    MacStreamOverlays::setSdlWindowAlpha(m_Window, m_WindowOpacityPercent / 100.0);
+#endif
+    syncQtOverlayWindowsWithSdlWindowState();
+}
+
+void Session::applyWindowOpacityPercent(int opacityPercent)
+{
+    m_WindowOpacityPercent = qBound(40, opacityPercent, 100);
+    if (!m_Window) {
+        return;
+    }
+#ifdef Q_OS_DARWIN
+    MacStreamOverlays::setSdlWindowAlpha(m_Window, m_WindowOpacityPercent / 100.0);
+#else
+    SDL_SetWindowOpacity(m_Window, m_WindowOpacityPercent / 100.0f);
+#endif
+    showStreamingToast(QStringLiteral("窗口不透明度：%1%").arg(m_WindowOpacityPercent), 1600);
+}
+
+void Session::exitFullscreenToWindowed()
+{
+    hideQtOverlayMenu();
+    m_WasCapturedBeforeMenu = false;
+    m_DeferCaptureRestore = false;
+
+    if (m_InputHandler != nullptr) {
+        m_InputHandler->raiseAllKeys();
+        if (!StreamingPreferences::isAbsoluteMouseMode(m_InputHandler->getMouseMode())) {
+            m_InputHandler->setCaptureActive(false);
+        }
+    }
+
+    if (!isStreamingWindowFullscreen()) {
+        m_IsFullScreen = false;
+        applyWindowScalePreset(m_WindowScalePercent);
+        showStreamingToast(QStringLiteral("当前已是窗口化模式"), 1600);
+        return;
+    }
+
+#if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
+    SDL_LockMutex(m_DecoderLock);
+    delete m_VideoDecoder;
+    m_VideoDecoder = nullptr;
+    SDL_UnlockMutex(m_DecoderLock);
+
+    SDL_Event resetEvent = {};
+    resetEvent.type = SDL_RENDER_DEVICE_RESET;
+    SDL_PushEvent(&resetEvent);
+#endif
+
+    if (m_WaylandStreamWindow != nullptr) {
+        m_WaylandStreamWindow->showNormal();
+        processQtOverlayEvents();
+    } else if (m_Window != nullptr) {
+        setSdlWindowFullscreen(false);
+#ifdef Q_OS_DARWIN
+        if (MacStreamOverlays::isSdlWindowNativeFullScreen(m_Window)) {
+            MacStreamOverlays::exitSdlWindowNativeFullScreen(m_Window);
+        }
+#endif
+    }
+
+    m_IsFullScreen = false;
+    applyWindowScalePreset(m_WindowScalePercent);
+    m_PendingWindowedGeometryRestoreTicks = SDL_GetTicks() + 520;
+
+    refreshMacOverlayAttachment();
+    if (m_MenuButton) {
+        m_MenuButton->setFullscreenState(false);
+    }
+    if (m_InputHandler != nullptr) {
+        m_InputHandler->updateKeyboardGrabState();
+        m_InputHandler->updatePointerRegionLock();
+    }
+    syncQtOverlayWindowsWithSdlWindowState();
+    showStreamingToast(QStringLiteral("已退回窗口化界面"), 2000);
+}
+
+void Session::rebuildSupportedVideoFormatsForCurrentPrefs()
+{
+    m_SupportedVideoFormats.clear();
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_AV1_HIGH10_444);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_AV1_MAIN10);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H265_REXT10_444);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H265_MAIN10);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_AV1_HIGH8_444);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_AV1_MAIN8);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H265_REXT8_444);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H265);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H264_HIGH8_444);
+    m_SupportedVideoFormats.append(VIDEO_FORMAT_H264);
+
+    if (!m_Preferences->enableYUV444) {
+        m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_YUV444);
+    } else {
+        m_SupportedVideoFormats.deprioritizeByMask(~VIDEO_FORMAT_MASK_YUV444);
+    }
+
+    if (!m_Preferences->enableHdr) {
+        m_SupportedVideoFormats.removeByMask(VIDEO_FORMAT_MASK_10BIT);
+        m_StreamConfig.hdrMode = 0;
+    } else {
+        m_SupportedVideoFormats.deprioritizeByMask(~VIDEO_FORMAT_MASK_10BIT);
+        m_StreamConfig.hdrMode = static_cast<int>(m_Preferences->hdrMode);
+    }
+
+#ifdef HAVE_PYROWAVE
+    if (m_Preferences->pyrowaveRequested() &&
+        !m_Preferences->enableYUV444 &&
+        m_Preferences->pyrowaveColorOverridesCompatible()) {
+        m_SupportedVideoFormats.prepend(VIDEO_FORMAT_PYROWAVE);
+    }
+#endif
+}
+
+void Session::applyPendingStreamReconfig()
+{
+    if (!m_PendingStreamReconfig) {
+        return;
+    }
+    m_PendingStreamReconfig = false;
+
+    m_StreamConfig.width = m_Preferences->width;
+    m_StreamConfig.height = m_Preferences->height;
+    if (m_Preferences->streamResolutionScale && m_Preferences->streamResolutionScaleRatio != 100) {
+        m_StreamConfig.width = ((m_StreamConfig.width * m_Preferences->streamResolutionScaleRatio / 100) / 8) * 8;
+        m_StreamConfig.height = ((m_StreamConfig.height * m_Preferences->streamResolutionScaleRatio / 100) / 8) * 8;
+    }
+    m_StreamConfig.fps = m_Preferences->fps;
+    m_StreamConfig.bitrate = m_Preferences->bitrateKbps;
+    rebuildSupportedVideoFormatsForCurrentPrefs();
+
+    if (!isStreamingWindowFullscreen()) {
+        applyWindowScalePreset(m_WindowScalePercent);
+    }
+
+    if (!m_PendingStreamReconfigToast.isEmpty()) {
+        showStreamingToast(m_PendingStreamReconfigToast, 2200);
+    }
+
+    if (tryReconnect()) {
+        if (!m_PendingStreamReconfigToast.isEmpty()) {
+            showStreamingToast(QString::fromUtf8("参数已生效：%1 × %2 · %3FPS")
+                                   .arg(m_StreamConfig.width)
+                                   .arg(m_StreamConfig.height)
+                                   .arg(m_StreamConfig.fps),
+                               2200);
+        }
+    }
+    m_PendingStreamReconfigToast.clear();
+}
+
+void Session::deliverCapturedScreenshot(QImage image)
+{
+    Session* s = s_ActiveSession;
+    if (s == nullptr || image.isNull()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s->m_CapturedScreenshotMutex);
+        s->m_CapturedScreenshot = std::move(image);
+        s->m_HasCapturedScreenshot.store(true, std::memory_order_release);
+    }
+    SDL_Event wakeEvent = {};
+    wakeEvent.type = SDL_USEREVENT;
+    wakeEvent.user.code = SDL_CODE_PROCESS_QT_OVERLAY_EVENTS;
+    SDL_PushEvent(&wakeEvent);
+}
+
+void Session::requestStreamScreenshot()
+{
+    m_ScreenshotRequested.store(true, std::memory_order_release);
+    // Request a fresh frame immediately so static desktops also capture within <16ms
+    LiRequestIdrFrame();
+}
+
+void Session::processCapturedScreenshot()
+{
+    if (!m_HasCapturedScreenshot.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    QImage shot;
+    {
+        std::lock_guard<std::mutex> lock(m_CapturedScreenshotMutex);
+        shot = std::move(m_CapturedScreenshot);
+    }
+    if (shot.isNull()) {
+        showStreamingToast(QString::fromUtf8("画面截图失败"), 2200);
+        return;
+    }
+
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        cb->setImage(shot);
+    }
+
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (baseDir.isEmpty()) {
+        baseDir = QDir::homePath() + QStringLiteral("/Pictures");
+    }
+    const QString saveDir = baseDir + QStringLiteral("/Moonlight Screenshots");
+    QDir().mkpath(saveDir);
+    const QString fileName = QStringLiteral("Moonlight-%1.png")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz")));
+    const QString fullPath = saveDir + QLatin1Char('/') + fileName;
+    const bool saved = shot.save(fullPath, "PNG");
+
+    if (saved) {
+        showStreamingToast(
+            QString::fromUtf8("已无损截图至剪贴板并保存 (%1 × %2)\n~/Pictures/Moonlight Screenshots")
+                .arg(shot.width())
+                .arg(shot.height()),
+            2800);
+    } else {
+        showStreamingToast(
+            QString::fromUtf8("已复制无损画面至剪贴板 (%1 × %2)")
+                .arg(shot.width())
+                .arg(shot.height()),
+            2200);
+    }
+}
+
+void Session::toggleViewOnlyMode()
+{
+    m_ViewOnlyMode = !m_ViewOnlyMode;
+    if (m_ViewOnlyMode && m_InputHandler) {
+        if (m_InputHandler->isCaptureActive()) {
+            m_InputHandler->setCaptureActive(false);
+        }
+        m_InputHandler->raiseAllKeys();
+    }
+    if (m_MenuButton) {
+        m_MenuButton->setViewOnlyState(m_ViewOnlyMode);
+    }
+    showStreamingToast(
+        m_ViewOnlyMode
+            ? QString::fromUtf8("已开启观看模式（只看不控防误触 · Ctrl+Opt+V 解锁）")
+            : QString::fromUtf8("已关闭观看模式，恢复远端键鼠控制"),
+        2400);
+}
+
+void Session::toggleFloatingCapsuleHidden()
+{
+    m_FloatingCapsuleHiddenInFullscreen = !m_FloatingCapsuleHiddenInFullscreen;
+    syncQtOverlayWindowsWithSdlWindowState();
+    showStreamingToast(
+        m_FloatingCapsuleHiddenInFullscreen
+            ? QString::fromUtf8("已隐藏全屏悬浮胶囊（按 Ctrl+Option+G 恢复显示）")
+            : QString::fromUtf8("已恢复显示悬浮胶囊"),
+        2200);
+}
+
+void Session::triggerRemoteSystemAction(OverlayMenuPanel::MenuAction action)
+{
+    if (!m_InputHandler || m_ConnectionInterrupted || isReconnecting()) {
+        return;
+    }
+
+    std::vector<short> chord;
+    QString toastMsg;
+
+    switch (action) {
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreenNext: {
+        m_NextSunshineScreenIndex = (m_NextSunshineScreenIndex % 3) + 1;
+        chord = { 0xA2, 0xA4, 0xA0, static_cast<short>(0x70 + m_NextSunshineScreenIndex - 1) };
+        toastMsg = QString::fromUtf8("已请求切换至远端显示器 %1").arg(m_NextSunshineScreenIndex);
+        break;
+    }
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen1:
+        m_NextSunshineScreenIndex = 1;
+        chord = { 0xA2, 0xA4, 0xA0, 0x70 };
+        toastMsg = QString::fromUtf8("已请求切换至远端显示器 1（主屏）");
+        break;
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen2:
+        m_NextSunshineScreenIndex = 2;
+        chord = { 0xA2, 0xA4, 0xA0, 0x71 };
+        toastMsg = QString::fromUtf8("已请求切换至远端显示器 2（副屏）");
+        break;
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen3:
+        m_NextSunshineScreenIndex = 3;
+        chord = { 0xA2, 0xA4, 0xA0, 0x72 };
+        toastMsg = QString::fromUtf8("已请求切换至远端显示器 3");
+        break;
+    case OverlayMenuPanel::MenuAction::SendTaskManager:
+        chord = { 0xA2, 0xA0, 0x1B };
+        toastMsg = QString::fromUtf8("已发送打开任务管理器 (Ctrl+Shift+Esc)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendShowDesktop:
+        chord = { 0x5B, 0x44 };
+        toastMsg = QString::fromUtf8("已发送显示/恢复桌面 (Win+D)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendFileExplorer:
+        chord = { 0x5B, 0x45 };
+        toastMsg = QString::fromUtf8("已发送打开资源管理器 (Win+E)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendAltTab:
+        chord = { 0xA4, 0x09 };
+        toastMsg = QString::fromUtf8("已发送切换远端活动窗口 (Alt+Tab)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendWinShiftS:
+        chord = { 0x5B, 0xA0, 0x53 };
+        toastMsg = QString::fromUtf8("已呼出远端区域截图工具 (Win+Shift+S)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendCtrlAltDel:
+        chord = { 0xA2, 0xA4, 0x2E };
+        toastMsg = QString::fromUtf8("已发送 Ctrl+Alt+Del 安全桌面指令");
+        break;
+    case OverlayMenuPanel::MenuAction::SendLockWorkstation:
+        chord = { 0x5B, 0x4C };
+        toastMsg = QString::fromUtf8("已发送锁定远端电脑指令 (Win+L)");
+        break;
+    case OverlayMenuPanel::MenuAction::SendAltF4:
+        chord = { 0xA4, 0x73 };
+        toastMsg = QString::fromUtf8("已发送关闭当前活动窗口 (Alt+F4)");
+        break;
+    default:
+        return;
+    }
+
+    const bool ok = m_InputHandler->sendRemoteSystemKeyChord(chord);
+    showStreamingToast(ok ? toastMsg : QString::fromUtf8("发送远端快捷键失败"), 2000);
 }
 
 bool Session::setSdlWindowFullscreen(bool fullscreen)
@@ -2799,6 +3206,9 @@ bool Session::isStreamingWindowFullscreen() const
 {
 #ifdef Q_OS_DARWIN
     if (m_MacNotchSpace && m_MacNotchSpace->isActive()) {
+        return true;
+    }
+    if (m_Window != nullptr && MacStreamOverlays::isSdlWindowNativeFullScreen(m_Window)) {
         return true;
     }
 #endif
@@ -2978,6 +3388,26 @@ void Session::showQtOverlayMenu(std::optional<QPoint> pointerGlobalPosition,
     m_MenuPanel->updateMouseState(mouseMode != StreamingPreferences::MM_RELATIVE,
                                   mouseMode == StreamingPreferences::MM_ABSOLUTE_LOCAL,
                                   supportsSunshineCursorShortcut(), m_WasCapturedBeforeMenu);
+    m_MenuPanel->updateStreamingParamsState(
+        isStreamingWindowFullscreen(),
+        m_StreamConfig.width,
+        m_StreamConfig.height,
+        m_StreamConfig.fps,
+        m_Preferences->enableHdr,
+        m_Preferences->enableYUV444,
+        m_Preferences->enableVsync,
+        m_Preferences->framePacing,
+        m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug),
+        !m_UserAudioMuted,
+        m_WindowAlwaysOnTop,
+        m_WindowScalePercent,
+        m_WindowOpacityPercent,
+        m_ViewOnlyMode,
+        m_Preferences->macCmdShortcuts,
+        m_Preferences->fullscreenAutoTuck,
+        m_LiveRttMs.load(std::memory_order_relaxed),
+        m_LiveRenderedFps.load(std::memory_order_relaxed));
+    m_MenuPanel->updateMicrophoneState(m_MicStream != nullptr);
 
     // Show menu based on user preference
     switch (m_Preferences->overlayMenuPosition) {
@@ -3076,11 +3506,16 @@ bool Session::isStreamingWindowMinimized() const
 
 void Session::syncQtOverlayWindowsWithSdlWindowState()
 {
+    m_IsFullScreen = isStreamingWindowFullscreen();
+    if (m_MenuButton) {
+        m_MenuButton->setFullscreenState(m_IsFullScreen);
+    }
+    refreshMacOverlayAttachment();
+
     // Detached overlay windows use WindowStaysOnTopHint so they can sit above
     // the SDL stream window. Hide them while another application owns input
-    // focus; otherwise the button would remain visible above that application
-    // even though the stream window itself is covered.
-    if (!isStreamingWindowVisible() || !isStreamingWindowFocused()) {
+    // focus (unless the user explicitly pinned the small window on top!).
+    if (!isStreamingWindowVisible() || (!isStreamingWindowFocused() && !m_WindowAlwaysOnTop)) {
         if (m_MenuPanel && m_MenuPanel->isMenuVisible()) {
             m_MenuPanel->closeMenu();
         }
@@ -3103,7 +3538,12 @@ void Session::syncQtOverlayWindowsWithSdlWindowState()
         return;
     }
 
+    if (!m_IsFullScreen) {
+        m_FloatingCapsuleHiddenInFullscreen = false;
+    }
+
     if (m_Preferences->overlayMenuPosition != StreamingPreferences::OMP_BUTTON ||
+        (m_IsFullScreen && m_FloatingCapsuleHiddenInFullscreen) ||
         (m_MenuPanel && (m_MenuPanel->isMenuVisible() || m_MenuPanel->isClosing()))) {
         m_MenuButton->hideButton();
         return;
@@ -3142,14 +3582,173 @@ void Session::dispatchQtMenuAction(OverlayMenuPanel::MenuAction action)
     case OverlayMenuPanel::MenuAction::QuitAndExit:
         combo = SdlInputHandler::KeyComboQuitAndExit;
         break;
+    case OverlayMenuPanel::MenuAction::ExitFullScreenToWindowed:
+        exitFullscreenToWindowed();
+        return;
     case OverlayMenuPanel::MenuAction::ToggleFullScreen:
+        if (isStreamingWindowFullscreen()) {
+            exitFullscreenToWindowed();
+            return;
+        }
         combo = SdlInputHandler::KeyComboToggleFullScreen;
         // Defer capture restore until after fullscreen toggle completes
         m_DeferCaptureRestore = true;
         break;
+    case OverlayMenuPanel::MenuAction::ToggleAlwaysOnTop:
+        m_WindowAlwaysOnTop = !m_WindowAlwaysOnTop;
+        if (m_Window) {
+#ifdef Q_OS_DARWIN
+            MacStreamOverlays::setSdlWindowAlwaysOnTop(m_Window, m_WindowAlwaysOnTop);
+#elif SDL_VERSION_ATLEAST(2, 0, 16)
+            SDL_SetWindowAlwaysOnTop(m_Window, m_WindowAlwaysOnTop ? SDL_TRUE : SDL_FALSE);
+#endif
+        }
+        showStreamingToast(m_WindowAlwaysOnTop ? QStringLiteral("已开启小窗置顶")
+                                               : QStringLiteral("已关闭窗口置顶"),
+                           1800);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleClientAudio:
+        m_UserAudioMuted = !m_UserAudioMuted;
+        showStreamingToast(m_UserAudioMuted ? QStringLiteral("已静音本机播放声音")
+                                            : QStringLiteral("已开启本机播放声音"),
+                           1800);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleHdr:
+        m_Preferences->enableHdr = !m_Preferences->enableHdr;
+        m_Preferences->save();
+        m_PendingStreamReconfigToast = m_Preferences->enableHdr
+                ? QStringLiteral("正在开启 HDR 串流...")
+                : QStringLiteral("正在切换回 SDR 串流...");
+        m_PendingStreamReconfig = true;
+        closeMenuOnReconfig:
+        if (m_MenuPanel && m_MenuPanel->isMenuVisible()) {
+            m_MenuPanel->closeMenu();
+        }
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleYUV444:
+        m_Preferences->enableYUV444 = !m_Preferences->enableYUV444;
+        m_Preferences->save();
+        m_PendingStreamReconfigToast = m_Preferences->enableYUV444
+                ? QStringLiteral("正在开启 4:4:4 真彩模式...")
+                : QStringLiteral("正在关闭 4:4:4 真彩模式...");
+        m_PendingStreamReconfig = true;
+        goto closeMenuOnReconfig;
+    case OverlayMenuPanel::MenuAction::ToggleVsync:
+        m_Preferences->enableVsync = !m_Preferences->enableVsync;
+        m_Preferences->save();
+        {
+            SDL_Event resetEv = {};
+            resetEv.type = SDL_RENDER_DEVICE_RESET;
+            SDL_PushEvent(&resetEv);
+        }
+        showStreamingToast(m_Preferences->enableVsync ? QStringLiteral("已开启垂直同步 (V-Sync)")
+                                                      : QStringLiteral("已关闭垂直同步"),
+                           1800);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleFramePacing:
+        m_Preferences->framePacing = !m_Preferences->framePacing;
+        m_Preferences->save();
+        {
+            SDL_Event resetEv = {};
+            resetEv.type = SDL_RENDER_DEVICE_RESET;
+            SDL_PushEvent(&resetEv);
+        }
+        showStreamingToast(m_Preferences->framePacing ? QStringLiteral("已开启帧率平滑")
+                                                      : QStringLiteral("已关闭帧率平滑"),
+                           1800);
+        return;
+    case OverlayMenuPanel::MenuAction::SetWindowScale82:
+    case OverlayMenuPanel::MenuAction::SetWindowScale65:
+    case OverlayMenuPanel::MenuAction::SetWindowScale45:
+    case OverlayMenuPanel::MenuAction::SetWindowScale100:
+    {
+        const int targetScale = (action == OverlayMenuPanel::MenuAction::SetWindowScale82) ? 82
+                              : (action == OverlayMenuPanel::MenuAction::SetWindowScale65) ? 65
+                              : (action == OverlayMenuPanel::MenuAction::SetWindowScale45) ? 45
+                                                                                           : 100;
+        m_WindowScalePercent = targetScale;
+        if (isStreamingWindowFullscreen()) {
+            exitFullscreenToWindowed();
+        } else {
+            applyWindowScalePreset(targetScale);
+            showStreamingToast(targetScale == 100
+                                   ? QStringLiteral("已切换窗口为实际大小 1:1")
+                                   : QStringLiteral("已调整窗口尺寸为 %1%").arg(targetScale),
+                               1800);
+        }
+        return;
+    }
+    case OverlayMenuPanel::MenuAction::SetWindowOpacity100:
+        applyWindowOpacityPercent(100);
+        return;
+    case OverlayMenuPanel::MenuAction::SetWindowOpacity85:
+        applyWindowOpacityPercent(85);
+        return;
+    case OverlayMenuPanel::MenuAction::SetWindowOpacity70:
+        applyWindowOpacityPercent(70);
+        return;
+    case OverlayMenuPanel::MenuAction::SetWindowOpacity55:
+        applyWindowOpacityPercent(55);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleViewOnlyMode:
+        toggleViewOnlyMode();
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleMacCmdShortcuts:
+        m_Preferences->macCmdShortcuts = !m_Preferences->macCmdShortcuts;
+        m_Preferences->save();
+        if (m_InputHandler) {
+            m_InputHandler->setMacCmdShortcuts(m_Preferences->macCmdShortcuts);
+        }
+        showStreamingToast(
+            m_Preferences->macCmdShortcuts
+                ? QString::fromUtf8("已开启 Mac 快捷键映射 (⌘C/V/Z/A/S/F → Ctrl)")
+                : QString::fromUtf8("已关闭 Mac 快捷键映射（⌘ 恢复为原生 Win 键）"),
+            2200);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleFullscreenAutoTuck:
+        m_Preferences->fullscreenAutoTuck = !m_Preferences->fullscreenAutoTuck;
+        m_Preferences->save();
+        if (m_MenuButton) {
+            m_MenuButton->setAutoTuckEnabled(m_Preferences->fullscreenAutoTuck);
+        }
+        showStreamingToast(
+            m_Preferences->fullscreenAutoTuck
+                ? QString::fromUtf8("已开启全屏闲置自动贴边半隐悬浮球")
+                : QString::fromUtf8("已关闭全屏自动半隐（悬浮球常驻显示）"),
+            2000);
+        return;
+    case OverlayMenuPanel::MenuAction::ToggleHideCapsuleInFullscreen:
+        if (!isStreamingWindowFullscreen()) {
+            showStreamingToast(QString::fromUtf8("仅全屏模式下支持隐藏悬浮胶囊 (Ctrl+Option+G)"), 2000);
+            return;
+        }
+        toggleFloatingCapsuleHidden();
+        return;
+    case OverlayMenuPanel::MenuAction::CaptureStreamScreenshot:
+        requestStreamScreenshot();
+        return;
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreenNext:
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen1:
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen2:
+    case OverlayMenuPanel::MenuAction::SwitchRemoteScreen3:
+    case OverlayMenuPanel::MenuAction::SendTaskManager:
+    case OverlayMenuPanel::MenuAction::SendShowDesktop:
+    case OverlayMenuPanel::MenuAction::SendFileExplorer:
+    case OverlayMenuPanel::MenuAction::SendAltTab:
+    case OverlayMenuPanel::MenuAction::SendWinShiftS:
+    case OverlayMenuPanel::MenuAction::SendCtrlAltDel:
+    case OverlayMenuPanel::MenuAction::SendLockWorkstation:
+    case OverlayMenuPanel::MenuAction::SendAltF4:
+        triggerRemoteSystemAction(action);
+        return;
     case OverlayMenuPanel::MenuAction::ToggleStatsOverlay:
-        combo = SdlInputHandler::KeyComboToggleStatsOverlay;
-        break;
+        m_OverlayManager.setOverlayState(
+            Overlay::OverlayDebug,
+            !m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug));
+        m_Preferences->showPerformanceOverlay =
+            m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug);
+        m_Preferences->save();
+        return;
     case OverlayMenuPanel::MenuAction::ToggleMouseMode:
         combo = SdlInputHandler::KeyComboToggleMouseMode;
         break;
@@ -4635,7 +5234,9 @@ bool Session::startConnectionAsync(const ReconnectBudget* budget)
         }
     }
 
-    emit connectionStarted();
+    if (!isReconnecting() && budget == nullptr) {
+        emit connectionStarted();
+    }
     m_AbrCurrentBitrateKbps->store(negotiatedBitrateKbps());
     startSunshineAbr(budget);
     startFileMappingUxProbe();
@@ -5266,6 +5867,22 @@ void Session::exec()
         // actually accepted (see startRuntimeBitrateWorker()).
         requestRuntimeBitrateChange(bitrateKbps);
     });
+    m_MenuPanel->setStreamConfigChangeCallback([this](int width, int height, int fps, int bitrateKbps) {
+        m_Preferences->width = width;
+        m_Preferences->height = height;
+        m_Preferences->fps = fps;
+        if (bitrateKbps > 0) {
+            m_Preferences->setBitrateForCodec(m_ActiveVideoFormat == VIDEO_FORMAT_PYROWAVE,
+                                              bitrateKbps);
+        } else if (m_Preferences->autoAdjustBitrate) {
+            m_Preferences->bitrateKbps = StreamingPreferences::getDefaultBitrate(
+                width, height, fps, m_Preferences->enableYUV444);
+        }
+        m_Preferences->save();
+        m_PendingStreamReconfigToast = QString::fromUtf8("正在切换画质：%1 × %2 · %3FPS...")
+                                           .arg(width).arg(height).arg(fps);
+        m_PendingStreamReconfig = true;
+    });
     updateRemoteUsbMenuState();
     m_MenuPanel->setCloseCallback([this]() {
         // Record close timestamp for edge-trigger debounce
@@ -5294,12 +5911,14 @@ void Session::exec()
 #ifdef Q_OS_DARWIN
     m_MacQtEventPumpInputGuard =
             std::make_unique<MacQtEventPumpInputGuard>(m_Window);
+    m_MacStreamOverlays = std::make_unique<MacStreamOverlays>();
 #endif
     m_MenuButton = new OverlayMenuButton(m_WaylandStreamWindow, overlayWindowMode);
+    m_MenuButton->setFullscreenState(isStreamingWindowFullscreen());
+    m_MenuButton->setAutoTuckEnabled(m_Preferences->fullscreenAutoTuck);
+    m_MenuButton->setViewOnlyState(m_ViewOnlyMode);
 #ifdef Q_OS_DARWIN
-    if (m_MacNotchSpace) {
-        m_MacNotchSpace->setOverlayWindows(m_MenuButton, m_MenuPanel, m_Toast);
-    }
+    refreshMacOverlayAttachment();
 #endif
 #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN) || \
         defined(HAVE_LINUX_DISPLAY_EVENT_MONITOR)
@@ -5313,6 +5932,13 @@ void Session::exec()
     m_MenuButton->setClickCallback([this](const QPoint& globalPosition,
                                           bool closeWhenPointerOutside) {
         showQtOverlayMenu(globalPosition, closeWhenPointerOutside);
+    });
+    m_MenuButton->setToggleFullscreenCallback([this]() {
+        if (isStreamingWindowFullscreen()) {
+            exitFullscreenToWindowed();
+        } else {
+            toggleFullscreen();
+        }
     });
 
     if (m_Preferences->overlayMenuPosition == StreamingPreferences::OMP_BUTTON) {
@@ -5785,6 +6411,7 @@ void Session::exec()
                 if (m_MacQtEventPumpInputGuard) {
                     m_MacQtEventPumpInputGuard->setStreamingWindow(m_Window);
                 }
+                refreshMacOverlayAttachment();
 #endif
 
                 // As of SDL 2.0.12, SDL_RecreateWindow() doesn't carry over mouse capture
@@ -5840,12 +6467,94 @@ void Session::exec()
                 }
                 break;
             }
-            // Ctrl+Alt+Shift+O toggles the Qt overlay menu.
+            // Ctrl+Alt+Shift+O or Ctrl+Option+M toggles the UU-style Qt overlay menu.
             const bool overlayMenuKey =
                 event.key.keysym.sym == SDLK_o || event.key.keysym.scancode == SDL_SCANCODE_O;
-            const bool overlayMenuShortcut = overlayMenuKey && (event.key.keysym.mod & KMOD_CTRL) &&
-                                             (event.key.keysym.mod & KMOD_ALT) &&
-                                             (event.key.keysym.mod & KMOD_SHIFT);
+            const bool uuMenuKey =
+                (event.key.keysym.sym == SDLK_m || event.key.keysym.scancode == SDL_SCANCODE_M) &&
+                (event.key.keysym.mod & KMOD_CTRL) && (event.key.keysym.mod & KMOD_ALT) &&
+                !(event.key.keysym.mod & KMOD_SHIFT);
+            const bool overlayMenuShortcut = (overlayMenuKey && (event.key.keysym.mod & KMOD_CTRL) &&
+                                              (event.key.keysym.mod & KMOD_ALT) &&
+                                              (event.key.keysym.mod & KMOD_SHIFT)) ||
+                                             uuMenuKey;
+
+            // UU远程风格快捷键：Ctrl+Option+Enter 在全屏下一键退回窗口化界面（窗口下切换游戏鼠标）
+            const bool ctrlOptNoShift =
+                (event.key.keysym.mod & KMOD_CTRL) && (event.key.keysym.mod & KMOD_ALT) &&
+                !(event.key.keysym.mod & KMOD_SHIFT);
+            const bool uuQuickExitFullscreen =
+                (event.key.keysym.sym == SDLK_RETURN || event.key.keysym.scancode == SDL_SCANCODE_RETURN) &&
+                ctrlOptNoShift;
+            // Ctrl+Option+G：全屏下显示/隐藏悬浮胶囊（对齐 UU 远程快捷键）
+            const bool uuToggleCapsuleShortcut =
+                (event.key.keysym.sym == SDLK_g || event.key.keysym.scancode == SDL_SCANCODE_G) &&
+                ctrlOptNoShift;
+            // Ctrl+Option+V：一键开启/关闭观看模式（防误触锁定）
+            const bool uuToggleViewOnlyShortcut =
+                (event.key.keysym.sym == SDLK_v || event.key.keysym.scancode == SDL_SCANCODE_V) &&
+                ctrlOptNoShift;
+            // Ctrl+Option+S：无损截取当前串流画面至剪贴板与图片文件夹
+            const bool uuScreenshotShortcut =
+                (event.key.keysym.sym == SDLK_s || event.key.keysym.scancode == SDL_SCANCODE_S) &&
+                ctrlOptNoShift;
+            // Ctrl+Option+D：循环切换远端下一块显示器
+            const bool uuCycleDisplayShortcut =
+                (event.key.keysym.sym == SDLK_d || event.key.keysym.scancode == SDL_SCANCODE_D) &&
+                ctrlOptNoShift;
+            // Cmd+Shift+F 在 macOS 下快速退回窗口 / 切换全屏
+            const bool macFullscreenShortcut =
+                (event.key.keysym.sym == SDLK_f || event.key.keysym.scancode == SDL_SCANCODE_F) &&
+                (event.key.keysym.mod & KMOD_GUI) && (event.key.keysym.mod & KMOD_SHIFT);
+
+            if (uuQuickExitFullscreen) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    if (isStreamingWindowFullscreen()) {
+                        exitFullscreenToWindowed();
+                    } else if (!m_ViewOnlyMode) {
+                        m_InputHandler->performSpecialKeyCombo(SdlInputHandler::KeyComboToggleMouseMode);
+                    }
+                }
+                break;
+            }
+            if (uuToggleCapsuleShortcut) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    if (isStreamingWindowFullscreen()) {
+                        toggleFloatingCapsuleHidden();
+                    } else {
+                        showStreamingToast(QString::fromUtf8("仅全屏模式下支持隐藏悬浮胶囊"), 1800);
+                    }
+                }
+                break;
+            }
+            if (uuToggleViewOnlyShortcut) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    toggleViewOnlyMode();
+                }
+                break;
+            }
+            if (uuScreenshotShortcut) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    requestStreamScreenshot();
+                }
+                break;
+            }
+            if (uuCycleDisplayShortcut) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    triggerRemoteSystemAction(OverlayMenuPanel::MenuAction::SwitchRemoteScreenNext);
+                }
+                break;
+            }
+            if (macFullscreenShortcut) {
+                if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
+                    if (isStreamingWindowFullscreen()) {
+                        exitFullscreenToWindowed();
+                    } else {
+                        toggleFullscreen();
+                    }
+                }
+                break;
+            }
             if (m_WaylandStreamWindow != nullptr && overlayMenuKey) {
                 if (event.type == SDL_KEYDOWN && overlayMenuShortcut) {
                     if (!m_WaylandOverlayShortcutPressed && event.key.repeat == 0) {
@@ -5864,6 +6573,9 @@ void Session::exec()
                 // Preserve the established repeat and key-up behavior on every
                 // SDL-owned window path.
                 toggleQtOverlayMenu();
+                break;
+            }
+            if (m_ViewOnlyMode) {
                 break;
             }
             m_InputHandler->handleKeyEvent(&event.key);
@@ -5912,6 +6624,20 @@ void Session::exec()
                 if (handled) {
                     break;
                 }
+            }
+
+            if (m_ViewOnlyMode) {
+                if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
+                    static Uint32 s_LastViewOnlyHintTicks = 0;
+                    const Uint32 nowTicks = SDL_GetTicks();
+                    if (nowTicks - s_LastViewOnlyHintTicks > 3500) {
+                        s_LastViewOnlyHintTicks = nowTicks;
+                        showStreamingToast(
+                            QString::fromUtf8("当前处于观看模式（防误触锁定 · 按 Ctrl+Opt+V 解锁）"),
+                            1800);
+                    }
+                }
+                break;
             }
 
             m_InputHandler->handleMouseButtonEvent(&event.button);
@@ -5999,6 +6725,10 @@ void Session::exec()
                 }
             }
 
+            if (m_ViewOnlyMode) {
+                break;
+            }
+
             m_InputHandler->handleMouseMotionEvent(&event.motion);
             break;
         }
@@ -6008,11 +6738,14 @@ void Session::exec()
                 break;
             }
 #endif
+            if (m_ViewOnlyMode) {
+                break;
+            }
             m_InputHandler->handleMouseWheelEvent(&event.wheel);
             break;
         case SDL_CONTROLLERAXISMOTION:
             // When menu is visible, consume axis events to prevent game input
-            if (m_MenuPanel && m_MenuPanel->isMenuVisible()) {
+            if ((m_MenuPanel && m_MenuPanel->isMenuVisible()) || m_ViewOnlyMode) {
                 break;
             }
             m_InputHandler->handleControllerAxisEvent(&event.caxis);
@@ -6047,6 +6780,9 @@ void Session::exec()
                         break;
                     }
                 }
+                break;
+            }
+            if (m_ViewOnlyMode) {
                 break;
             }
             m_InputHandler->handleControllerButtonEvent(&event.cbutton);
@@ -6098,6 +6834,9 @@ void Session::exec()
                     break;
                 }
             }
+            if (m_ViewOnlyMode) {
+                break;
+            }
             m_InputHandler->handleTouchFingerEvent(&event.tfinger);
             break;
         case SDL_DISPLAYEVENT:
@@ -6113,6 +6852,26 @@ void Session::exec()
         processClipboardHelperMessages();
         processFileMappingUxProbeResult();
         processFileMappingMountResult();
+        processCapturedScreenshot();
+
+        // Sync live RTT/FPS telemetry & fullscreen auto-tuck on the floating capsule
+        {
+            const Uint32 nowTelemetryTicks = SDL_GetTicks();
+            if (m_MenuButton && nowTelemetryTicks - m_LastCapsuleTelemetrySyncTicks >= 450) {
+                m_LastCapsuleTelemetrySyncTicks = nowTelemetryTicks;
+                int rttMs = m_LiveRttMs.load(std::memory_order_relaxed);
+                if (rttMs <= 0) {
+                    uint32_t estRtt = 0, estVar = 0;
+                    if (LiGetEstimatedRttInfo(&estRtt, &estVar)) {
+                        rttMs = static_cast<int>(estRtt);
+                    }
+                }
+                const int fpsVal = m_LiveRenderedFps.load(std::memory_order_relaxed);
+                m_MenuButton->updateLiveTelemetry(rttMs, fpsVal);
+                m_MenuButton->tickAutoTuck();
+            }
+        }
+
         processQtEventsDuringStream();
 #ifdef MOONLIGHT_ENABLE_FUNCTION_TESTS
         if (m_StylusReplayTest) {
@@ -6122,6 +6881,21 @@ void Session::exec()
 
         // Deferred microphone toggle — runs outside processEvents() to avoid
         // heap corruption when creating QAudioSource within nested event loops
+        // Post-fullscreen-exit macOS Space settle verification
+        if (m_PendingWindowedGeometryRestoreTicks != 0 &&
+            SDL_TICKS_PASSED(SDL_GetTicks(), m_PendingWindowedGeometryRestoreTicks)) {
+            m_PendingWindowedGeometryRestoreTicks = 0;
+            if (!isStreamingWindowFullscreen()) {
+                applyWindowScalePreset(m_WindowScalePercent);
+                refreshMacOverlayAttachment();
+            }
+        }
+
+        // Deferred stream parameter reconfiguration (resolution / FPS / HDR / YUV444)
+        if (m_PendingStreamReconfig) {
+            applyPendingStreamReconfig();
+        }
+
         if (m_PendingMicToggle) {
             m_PendingMicToggle = false;
             if (m_MicStream) {
@@ -6181,6 +6955,7 @@ DispatchDeferredCleanup:
         m_Toast = nullptr;
     }
 #ifdef Q_OS_DARWIN
+    m_MacStreamOverlays.reset();
     m_MacQtEventPumpInputGuard.reset();
 #endif
 

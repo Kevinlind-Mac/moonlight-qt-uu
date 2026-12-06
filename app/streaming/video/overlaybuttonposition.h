@@ -14,6 +14,10 @@ public:
     static QPoint defaultPosition(const QRect& parentGeometry,
                                   const QSize& buttonSize,
                                   int margin);
+    static QPoint defaultTopCenterPosition(const QRect& parentGeometry,
+                                           const QSize& buttonSize,
+                                           int margin);
+    static QPointF snapNormalizedToEdge(const QPointF& normalizedPosition);
     static QPoint clamp(const QPoint& position,
                         const QRect& parentGeometry,
                         const QSize& buttonSize,

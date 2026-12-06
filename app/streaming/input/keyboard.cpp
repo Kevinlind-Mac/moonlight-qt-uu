@@ -15,6 +15,106 @@
 #define VK_NUMPAD0 0x60
 #endif
 
+namespace {
+bool isMacCtrlShortcutTarget(SDL_Scancode sc)
+{
+    switch (sc) {
+    case SDL_SCANCODE_A:
+    case SDL_SCANCODE_B:
+    case SDL_SCANCODE_C:
+    case SDL_SCANCODE_F:
+    case SDL_SCANCODE_G:
+    case SDL_SCANCODE_H:
+    case SDL_SCANCODE_I:
+    case SDL_SCANCODE_J:
+    case SDL_SCANCODE_K:
+    case SDL_SCANCODE_N:
+    case SDL_SCANCODE_O:
+    case SDL_SCANCODE_P:
+    case SDL_SCANCODE_R:
+    case SDL_SCANCODE_S:
+    case SDL_SCANCODE_T:
+    case SDL_SCANCODE_U:
+    case SDL_SCANCODE_V:
+    case SDL_SCANCODE_W:
+    case SDL_SCANCODE_X:
+    case SDL_SCANCODE_Y:
+    case SDL_SCANCODE_Z:
+    case SDL_SCANCODE_1:
+    case SDL_SCANCODE_2:
+    case SDL_SCANCODE_3:
+    case SDL_SCANCODE_4:
+    case SDL_SCANCODE_5:
+    case SDL_SCANCODE_6:
+    case SDL_SCANCODE_7:
+    case SDL_SCANCODE_8:
+    case SDL_SCANCODE_9:
+    case SDL_SCANCODE_0:
+    case SDL_SCANCODE_MINUS:
+    case SDL_SCANCODE_EQUALS:
+    case SDL_SCANCODE_LEFTBRACKET:
+    case SDL_SCANCODE_RIGHTBRACKET:
+    case SDL_SCANCODE_SLASH:
+    case SDL_SCANCODE_BACKSLASH:
+    case SDL_SCANCODE_SEMICOLON:
+    case SDL_SCANCODE_APOSTROPHE:
+    case SDL_SCANCODE_COMMA:
+    case SDL_SCANCODE_PERIOD:
+    case SDL_SCANCODE_GRAVE:
+    case SDL_SCANCODE_BACKSPACE:
+    case SDL_SCANCODE_RETURN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isExtendedWindowsVk(short vk)
+{
+    switch (vk & 0xFF) {
+    case 0x5B: // VK_LWIN
+    case 0x5C: // VK_RWIN
+    case 0x5D: // VK_APPS
+    case 0xA3: // VK_RCONTROL
+    case 0xA5: // VK_RMENU
+    case 0x21: // VK_PRIOR
+    case 0x22: // VK_NEXT
+    case 0x23: // VK_END
+    case 0x24: // VK_HOME
+    case 0x25: // VK_LEFT
+    case 0x26: // VK_UP
+    case 0x27: // VK_RIGHT
+    case 0x28: // VK_DOWN
+    case 0x2C: // VK_SNAPSHOT
+    case 0x2D: // VK_INSERT
+    case 0x2E: // VK_DELETE
+        return true;
+    default:
+        return false;
+    }
+}
+
+char modifierBitForVk(short vk)
+{
+    switch (vk & 0xFF) {
+    case 0xA2:
+    case 0xA3:
+        return MODIFIER_CTRL;
+    case 0xA4:
+    case 0xA5:
+        return MODIFIER_ALT;
+    case 0xA0:
+    case 0xA1:
+        return MODIFIER_SHIFT;
+    case 0x5B:
+    case 0x5C:
+        return MODIFIER_META;
+    default:
+        return 0;
+    }
+}
+} // namespace
+
 void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
 {
     switch (combo) {
@@ -293,6 +393,61 @@ void SdlInputHandler::requestHostCursorToggle()
                                 result == KeyboardState::ShortcutResult::Queued ? 2000 : 4000);
 }
 
+void SdlInputHandler::setMacCmdShortcuts(bool enabled)
+{
+    if (m_MacCmdShortcuts == enabled) {
+        return;
+    }
+    raiseAllKeys();
+    m_MacCmdShortcuts = enabled;
+}
+
+bool SdlInputHandler::sendRemoteSystemKeyChord(const std::vector<short>& vkCodes)
+{
+    if (vkCodes.empty()) {
+        return false;
+    }
+    Session* session = Session::get();
+    if (session == nullptr || session->m_ConnectionInterrupted || session->isReconnecting()) {
+        return false;
+    }
+
+    raiseAllKeys();
+
+    struct SentKey {
+        short code;
+        char mods;
+    };
+    std::vector<SentKey> pressed;
+    pressed.reserve(vkCodes.size());
+
+    char runningMods = 0;
+    bool failed = false;
+    for (short rawVk : vkCodes) {
+        runningMods |= modifierBitForVk(rawVk);
+        const char keyMods = runningMods | (isExtendedWindowsVk(rawVk) ? MODIFIER_EXTENDED : 0);
+        const short wireCode = static_cast<short>(0x8000 | (rawVk & 0xFF));
+        if (LiSendKeyboardEvent2(wireCode, KEY_ACTION_DOWN, keyMods, 0) != 0) {
+            failed = true;
+            break;
+        }
+        const uint32_t state = KeyboardState::pack(wireCode, keyMods, 0);
+        m_KeysDown.insert(state);
+        m_ForwardedKeys.insert(state);
+        pressed.push_back({ wireCode, keyMods });
+    }
+
+    for (auto it = pressed.rbegin(); it != pressed.rend(); ++it) {
+        if (LiSendKeyboardEvent2(it->code, KEY_ACTION_UP, it->mods, 0) == 0) {
+            m_KeysDown.remove(KeyboardState::pack(it->code, it->mods, 0));
+        } else {
+            failed = true;
+        }
+    }
+
+    return !failed;
+}
+
 SdlInputHandler::KeyCombo
 SdlInputHandler::matchSpecialKeyCombo(const SDL_KeyboardEvent& event) const
 {
@@ -519,20 +674,53 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
                 modifiers |= MODIFIER_EXTENDED;
                 break;
             case SDL_SCANCODE_LGUI:
+            case SDL_SCANCODE_RGUI:
+                if (m_MacCmdShortcuts && !m_SwapWinAltKeys) {
+                    if (event->state == SDL_PRESSED) {
+                        m_DeferredMacGuiScancode = event->keysym.scancode;
+                        return;
+                    }
+                    const Uint8* kbState = SDL_GetKeyboardState(nullptr);
+                    const bool otherGuiHeld =
+                        (event->keysym.scancode == SDL_SCANCODE_LGUI
+                             ? kbState[SDL_SCANCODE_RGUI]
+                             : kbState[SDL_SCANCODE_LGUI]) != 0;
+                    if (m_SyntheticMacCtrlDown && !otherGuiHeld) {
+                        const short ctrlVk = static_cast<short>(0x8000 | 0xA2);
+                        if (LiSendKeyboardEvent2(ctrlVk, KEY_ACTION_UP, 0, 0) == 0) {
+                            m_KeysDown.remove(KeyboardState::pack(ctrlVk, 0, 0));
+                        }
+                        m_SyntheticMacCtrlDown = false;
+                        m_MacCtrlTranslatedKeys.clear();
+                        m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+                        return;
+                    }
+                    if (m_DeferredMacGuiScancode != SDL_SCANCODE_UNKNOWN && !otherGuiHeld) {
+                        const SDL_Scancode tapped = m_DeferredMacGuiScancode;
+                        m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+                        if (isSystemKeyCaptureActive()) {
+                            const short winVk = static_cast<short>(
+                                0x8000 | (tapped == SDL_SCANCODE_RGUI ? 0x5C : 0x5B));
+                            if (LiSendKeyboardEvent2(winVk, KEY_ACTION_DOWN, MODIFIER_EXTENDED, 0) == 0) {
+                                m_ForwardedKeys.insert(KeyboardState::pack(winVk, MODIFIER_EXTENDED, 0));
+                                LiSendKeyboardEvent2(winVk, KEY_ACTION_UP, MODIFIER_EXTENDED, 0);
+                            }
+                        }
+                        return;
+                    }
+                }
                 if (!isSystemKeyCaptureActive()) {
                     return;
                 }
-                keyCode = m_SwapWinAltKeys ? 0xA4 : 0x5B;
-                if (!m_SwapWinAltKeys) {
+                if (event->keysym.scancode == SDL_SCANCODE_LGUI) {
+                    keyCode = m_SwapWinAltKeys ? 0xA4 : 0x5B;
+                    if (!m_SwapWinAltKeys) {
+                        modifiers |= MODIFIER_EXTENDED;
+                    }
+                } else {
+                    keyCode = m_SwapWinAltKeys ? 0xA5 : 0x5C;
                     modifiers |= MODIFIER_EXTENDED;
                 }
-                break;
-            case SDL_SCANCODE_RGUI:
-                if (!isSystemKeyCaptureActive()) {
-                    return;
-                }
-                keyCode = m_SwapWinAltKeys ? 0xA5 : 0x5C;
-                modifiers |= MODIFIER_EXTENDED;
                 break;
             case SDL_SCANCODE_APPLICATION:
                 keyCode = 0x5D;
@@ -622,6 +810,43 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         }
     }
 
+    if (m_MacCmdShortcuts && !m_SwapWinAltKeys) {
+        if (event->state == SDL_PRESSED) {
+            if ((event->keysym.mod & KMOD_GUI) != 0 &&
+                (event->keysym.mod & (KMOD_CTRL | KMOD_ALT)) == 0 &&
+                isMacCtrlShortcutTarget(event->keysym.scancode)) {
+                m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+                if (!m_SyntheticMacCtrlDown) {
+                    const short ctrlVk = static_cast<short>(0x8000 | 0xA2);
+                    if (LiSendKeyboardEvent2(ctrlVk, KEY_ACTION_DOWN, 0, 0) == 0) {
+                        const uint32_t ctrlState = KeyboardState::pack(ctrlVk, 0, 0);
+                        m_KeysDown.insert(ctrlState);
+                        m_ForwardedKeys.insert(ctrlState);
+                        m_SyntheticMacCtrlDown = true;
+                    }
+                }
+                m_MacCtrlTranslatedKeys.insert(event->keysym.scancode);
+                modifiers = static_cast<char>((modifiers & ~MODIFIER_META) | MODIFIER_CTRL);
+            } else if (m_DeferredMacGuiScancode != SDL_SCANCODE_UNKNOWN) {
+                const SDL_Scancode deferred = m_DeferredMacGuiScancode;
+                m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+                if (isSystemKeyCaptureActive()) {
+                    const short winVk = static_cast<short>(
+                        0x8000 | (deferred == SDL_SCANCODE_RGUI ? 0x5C : 0x5B));
+                    if (LiSendKeyboardEvent2(winVk, KEY_ACTION_DOWN, MODIFIER_EXTENDED, 0) == 0) {
+                        const uint32_t winState = KeyboardState::pack(winVk, MODIFIER_EXTENDED, 0);
+                        m_KeysDown.insert(winState);
+                        m_ForwardedKeys.insert(winState);
+                    }
+                    modifiers |= MODIFIER_META;
+                }
+            }
+        } else if (m_MacCtrlTranslatedKeys.remove(event->keysym.scancode)) {
+            modifiers = static_cast<char>(
+                (modifiers & ~MODIFIER_META) | (m_SyntheticMacCtrlDown ? MODIFIER_CTRL : 0));
+        }
+    }
+
     keyCode |= 0x8000;
     flags = shouldNotConvertToScanCodeOnServer ? SS_KBE_FLAG_NON_NORMALIZED : 0;
 
@@ -684,6 +909,11 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 void SdlInputHandler::raiseAllKeys(bool clearLocalKeys, bool includeForwardedKeys,
                                    bool clearForwardedKeys)
 {
+    if (clearLocalKeys) {
+        m_SyntheticMacCtrlDown = false;
+        m_DeferredMacGuiScancode = SDL_SCANCODE_UNKNOWN;
+        m_MacCtrlTranslatedKeys.clear();
+    }
     QSet<uint32_t> pendingKeys = m_KeysDown;
     if (includeForwardedKeys) {
         pendingKeys.unite(m_ForwardedKeys);
